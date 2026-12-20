@@ -1,0 +1,33 @@
+{
+  "format": "laceleaf-patch@2",
+  "base_edition": "field-copy",
+  "reviewer": "Sam",
+  "created_at": "2026-12-20T12:00:00Z",
+  "edits": [
+    {
+      "table": "labels",
+      "key": ["page", "code"],
+      "rows": [{"page": 7, "code": "007", "label": "Café"}],
+      "partial": false,
+      "delete_keys": [[7, "old"]],
+      "expected_unit_refs": [[[7, "007"], null], [[7, "old"], "labels:1.0"]],
+      "reviewer": "Sam",
+      "edited_at": "2026-12-20T11:59:00Z",
+      "extra": {"keep": true}
+    }
+  ],
+  "reviews": [
+    {
+      "layer": "ex",
+      "target": "src:3.0",
+      "verdict": "correct",
+      "aspect": "",
+      "note": "No names",
+      "reviewer": "Sam",
+      "sample": null,
+      "reviewed_at": "2026-12-20T11:58:00Z",
+      "expected_results_sig": "",
+      "extra": {"keep": true}
+    }
+  ]
+}

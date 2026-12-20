@@ -1,0 +1,27 @@
+{
+  "digest": [
+    {"parts": [], "size": 8, "expected": "71857576257465c7"},
+    {"parts": [1], "size": 8, "expected": "d904f97e24baef89"},
+    {"parts": [1.0], "size": 8, "expected": "4ecdccdeeff91146"},
+    {"parts": [{"z": [true, null, "café 🐭"], "a": -0.0}, "e\u0301"], "size": 16, "expected": "d61020b6201ebba8a82e8360eec63a13"}
+  ],
+  "row_hash": [
+    {"row": {"a": 1}, "columns": ["b", "a"], "expected": "97845aca9da02a71fb6d3fdd3b138742601a1da6261c383a85be27ba63377278"},
+    {"row": {"a": 1, "b": null}, "columns": ["a", "b"], "expected": "36d006fc822932036a568d4c86f3b4635b96bbaff95aec7e072753c685e24fed"},
+    {"row": {"p": [{"lon": 2.0, "lat": -1.5}], "s": "café"}, "columns": ["p", "s"], "expected": "e1987325962416f09e4b68889058b392f2923c95cbff5c2cc9584692b58a630e"}
+  ],
+  "citation_ref": [
+    {"unit": "src:3.0", "kind": "WholeUnit", "args": [], "expected": "unit:src:3.0"},
+    {"unit": "files:1.0", "kind": "WholeFile", "args": [], "expected": "files:1.0#file"},
+    {"unit": "src:3.0", "kind": "TextSpan", "args": [2, 6, "body"], "expected": "src:3.0#body:2-6"},
+    {"unit": "src:3.0", "kind": "Box", "args": [0, 1e-7, 0.5, 1], "options": {"quote": "Café"}, "expected": "src:3.0#b:0.0,1e-07,0.5,1.0:5a55f5593af8"},
+    {"unit": "src:3.0", "kind": "TimeRange", "args": [0.0, 1.25], "options": {"label": "clip", "meta": {"z": 2, "a": 1}}, "expected": "src:3.0#t:0.0-1.25:14fd42a70c3d"},
+    {"unit": "src:3.0", "kind": "OpaqueLocation", "args": ["raster_region", 2, {"y": 7, "x": 1}], "expected": "src:3.0#k:raster_region:d0f953e0ed7a"}
+  ],
+  "tool": [
+    {"name": "ocr", "version": 1, "tag": null, "expected": "version:832ab95bd6e06569"},
+    {"name": "ocr", "version": "1", "tag": null, "expected": "version:2db685e869a04c64"},
+    {"name": "ocr", "version": 1, "tag": "vision", "expected": "version:f280f4f96303161e"},
+    {"name": "ocr", "version": 1, "tag": "rapidocr", "expected": "version:35fae16626af7bec"}
+  ]
+}
