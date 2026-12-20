@@ -102,7 +102,8 @@ AUTO_KMEANS_THRESHOLD = AUTO_DBSCAN_THRESHOLD
 
 _PAGE_MODES = ("all", "first", "mean")
 _METHODS = ("auto", "agglomerative", "dbscan", "kmeans")
-_THRESHOLD_HELP = "threshold= is required (cosine distance from 0 to 2)"
+_DEFAULT_AGGLOMERATIVE_THRESHOLD = 0.35
+_DEFAULT_DBSCAN_THRESHOLD = 0.25
 
 
 _CHUNK = 1024   # rows per block of pairwise distances: memory is _CHUNK x n, never n x n
@@ -599,19 +600,11 @@ def _validate_cluster_args(  # noqa: PLR0913 (mirrors cluster options)
         isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not 0 <= threshold <= 2
     ):
         raise laceleaf.LaceleafError("invalid_argument", f"threshold must be a cosine distance from 0 to 2, not {threshold!r}")
-    if method in ("agglomerative", "dbscan") and threshold is None:
-        raise laceleaf.LaceleafError("invalid_argument", f"cluster(method={method!r}): {_THRESHOLD_HELP}")
-    if method == "auto":
-        if k is not None and threshold is not None:
-            raise laceleaf.LaceleafError(
-                "invalid_argument",
-                "cluster(method='auto') accepts either k= (for k-means) or threshold= (for agglomerative/dbscan), not both",
-            )
-        if k is None and threshold is None:
-            raise laceleaf.LaceleafError(
-                "invalid_argument",
-                f"cluster(): {_THRESHOLD_HELP}; or pass k= / method='kmeans'",
-            )
+    if method == "auto" and k is not None and threshold is not None:
+        raise laceleaf.LaceleafError(
+            "invalid_argument",
+            "cluster(method='auto') accepts either k= (for k-means) or threshold= (for agglomerative/dbscan), not both",
+        )
 
 
 @laceleaf.tool(
@@ -642,12 +635,16 @@ def cluster(  # noqa: PLR0913 (one setting per option)
       vectors and sets `source_ref` to the file ref when page-derived.
     - Rows are compared by cosine direction (each scaled to unit length). Pass `center=True` to subtract the mean
       direction first (useful for `page_fingerprint`).
-    - `method="auto"` (default) requires `threshold=` (or `k=` for k-means, not both). With `threshold=`, it runs
-      `"agglomerative"` up to `AUTO_DBSCAN_THRESHOLD` (20,000) rows and `"dbscan"` above that, preserving `-1` for
-      ungrouped rows.
+    - `method="auto"` (default) runs `"agglomerative"` up to `AUTO_DBSCAN_THRESHOLD` (20,000) rows and `"dbscan"`
+      above that, preserving `-1` for ungrouped rows. Pass `k=` (without `threshold=`) to run k-means instead.
+    - `threshold` is a cosine distance from 0 to 2. When omitted, conservative defaults apply (`0.35` for
+      `"agglomerative"`, `0.25` for `"dbscan"`), chosen to favor clean groups over recall and leave uncertain rows
+      at `-1`. The right threshold depends on your embedding model, corpus, and method, so it will often differ from
+      these defaults: expect to tune it on a sample of your data. Lowering it splits groups and leaves more rows at
+      `-1`; raising it merges more rows and, for `"dbscan"`, can chain unrelated items into one large cluster.
     - `method="agglomerative"` (average linkage) and `method="dbscan"` (cosine DBSCAN, using `usearch` ANN above
-      `AUTO_DBSCAN_THRESHOLD` when installed) require `threshold=` and leave rows in groups smaller than `min_size`
-      (default 3, or 2 for `pages="first"` / `"mean"`) ungrouped (`cluster = -1`).
+      `AUTO_DBSCAN_THRESHOLD` when installed) leave rows in groups smaller than `min_size` (default 3, or 2 for
+      `pages="first"` / `"mean"`) ungrouped (`cluster = -1`).
     - `method="kmeans"` puts every row in a cluster; `k=None` picks k from 2 to `max_k` by mean silhouette.
     - `distance` is the cosine distance to the cluster's centroid (or nearest centroid for `-1`). `tightness` is the
       cluster's mean silhouette (-1 to 1; higher is tighter); clusters are numbered tightest first.
@@ -661,11 +658,11 @@ def cluster(  # noqa: PLR0913 (one setting per option)
     if method == "kmeans" or (method == "auto" and k is not None):
         labels = _kmeans(x, min(k, len(reps)), seed) if k is not None else _best_kmeans(x, max_k, seed)
     elif method == "dbscan" or (method == "auto" and len(reps) > AUTO_DBSCAN_THRESHOLD):
-        assert threshold is not None
-        labels = _dbscan(x, float(threshold), eff_min_size, use_ann=len(reps) > AUTO_DBSCAN_THRESHOLD)
+        eff_threshold = _DEFAULT_DBSCAN_THRESHOLD if threshold is None else float(threshold)
+        labels = _dbscan(x, eff_threshold, eff_min_size, use_ann=len(reps) > AUTO_DBSCAN_THRESHOLD)
     else:
-        assert threshold is not None
-        labels = _agglomerative(x, float(threshold), eff_min_size)
+        eff_threshold = _DEFAULT_AGGLOMERATIVE_THRESHOLD if threshold is None else float(threshold)
+        labels = _agglomerative(x, eff_threshold, eff_min_size)
     return _cluster_rows(reps, x, labels)
 
 

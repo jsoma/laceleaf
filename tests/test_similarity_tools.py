@@ -1055,15 +1055,79 @@ def _dense_dbscan(x: Any, eps: float, min_samples: int) -> Any:
     return out
 
 
-def test_cluster_requires_threshold_and_rejects_ambiguous_auto_args(b: laceleaf.Bucket) -> None:
-    _vector_table(b)
-    for bad_kwargs in ({}, {"method": "agglomerative"}, {"method": "dbscan"}):
-        with pytest.raises(laceleaf.LaceleafError) as exc:
-            b["vecs"].run(tt.cluster(**bad_kwargs), into="missing_thr", strict=True)
-        assert exc.value.code == "invalid_argument"
-        msg = str(exc.value)
-        assert "threshold=" in msg and "0 to 2" in msg and "for faces" not in msg and "voiceprints" not in msg
+def test_cluster_uses_conservative_default_thresholds(
+    b: laceleaf.Bucket, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from laceleaf_tools.vectors import similarity
 
+    # Build 3 rings of 3 vectors each with pairwise cosine distances ~0.18, ~0.30, and ~0.45:
+    # - 0.18 groups under both conservative defaults (dbscan 0.25 and agglomerative 0.35)
+    # - 0.30 groups under agglomerative's 0.35 default, stays -1 under dbscan's 0.25 default
+    # - 0.45 stays -1 under both conservative defaults
+    def _ring(axis: int, dist: float) -> list[list[float]]:
+        b_mag = math.sqrt(dist / 1.5)
+        a_mag = math.sqrt(1.0 - b_mag * b_mag)
+        u = ((1.0, 0.0), (-0.5, math.sqrt(3.0) / 2.0), (-0.5, -math.sqrt(3.0) / 2.0))
+        vecs: list[list[float]] = []
+        for ux, uy in u:
+            v = [0.0] * 9
+            v[axis * 3], v[axis * 3 + 1], v[axis * 3 + 2] = a_mag, b_mag * ux, b_mag * uy
+            vecs.append(v)
+        return vecs
+
+    rows = [
+        {"id": f"{ring_name}_{i}", "vec": v}
+        for ring_name, axis, dist in (("tight", 0, 0.18), ("mid", 1, 0.30), ("wide", 2, 0.45))
+        for i, v in enumerate(_ring(axis, dist))
+    ]
+    b.add_table("rings", rows, key="id")
+
+    b["rings"].run(tt.cluster(), into="def_auto", strict=True)
+    b["rings"].run(tt.cluster(method="agglomerative"), into="def_agg", strict=True)
+    b["rings"].run(
+        tt.cluster(method="agglomerative", threshold=similarity._DEFAULT_AGGLOMERATIVE_THRESHOLD),
+        into="exp_agg",
+        strict=True,
+    )
+    b["rings"].run(tt.cluster(method="dbscan"), into="def_db", strict=True)
+    b["rings"].run(
+        tt.cluster(method="dbscan", threshold=similarity._DEFAULT_DBSCAN_THRESHOLD),
+        into="exp_db",
+        strict=True,
+    )
+
+    def _clusters_for(layer: str) -> list[tuple[str, int]]:
+        return b.sql(
+            f"SELECT r.id, c.cluster FROM rings r JOIN {layer} c ON c.source_ref = r.unit_ref ORDER BY r.id"
+        ).fetchall()
+
+    auto_rows, agg_rows, exp_agg_rows = _clusters_for("def_auto"), _clusters_for("def_agg"), _clusters_for("exp_agg")
+    assert auto_rows == agg_rows == exp_agg_rows
+    by_id_agg = dict(auto_rows)
+    assert len({by_id_agg[f"tight_{i}"] for i in range(3)}) == 1 and by_id_agg["tight_0"] >= 0
+    assert len({by_id_agg[f"mid_{i}"] for i in range(3)}) == 1 and by_id_agg["mid_0"] >= 0
+    assert by_id_agg["tight_0"] != by_id_agg["mid_0"]
+    assert {by_id_agg[f"wide_{i}"] for i in range(3)} == {-1}
+
+    db_rows, exp_db_rows = _clusters_for("def_db"), _clusters_for("exp_db")
+    assert db_rows == exp_db_rows
+    by_id_db = dict(db_rows)
+    assert len({by_id_db[f"tight_{i}"] for i in range(3)}) == 1 and by_id_db["tight_0"] >= 0
+    assert {by_id_db[f"mid_{i}"] for i in range(3)} == {-1}
+    assert {by_id_db[f"wide_{i}"] for i in range(3)} == {-1}
+
+    # Above AUTO_DBSCAN_THRESHOLD with threshold=None: auto uses DBSCAN's tighter conservative default (0.25)
+    monkeypatch.setattr(similarity, "AUTO_DBSCAN_THRESHOLD", 5)
+    b["rings"].run(tt.cluster(), into="def_auto_big", strict=True)
+    assert _clusters_for("def_auto_big") == db_rows
+
+    # Docstring documents both conservative defaults and warns that the right threshold depends on model/corpus
+    doc = tt.cluster.__doc__ or ""
+    assert "0.35" in doc and "0.25" in doc and "model" in doc and "corpus" in doc
+
+
+def test_cluster_rejects_ambiguous_auto_args_and_runs_kmeans_without_threshold(b: laceleaf.Bucket) -> None:
+    _vector_table(b)
     with pytest.raises(laceleaf.LaceleafError) as exc:
         b["vecs"].run(tt.cluster(k=3, threshold=0.3), into="ambiguous", strict=True)
     assert exc.value.code == "invalid_argument"
