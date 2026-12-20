@@ -134,6 +134,7 @@ def test_frames_are_a_lazy_selection_of_sample_units(b, tmp_path):
     assert frame_rows(out) == [(0.0, 0.0, 0.25), (0.5, 0.5, 0.75), (1.0, 1.0, 1.25), (1.5, 1.5, 1.75)]
     for (doc, t0) in out.project("image, t0").fetchall():
         with Image.open(b.file_path(doc)) as image:
+            assert image.format == "JPEG"
             assert abs(image.convert("L").getpixel((16, 16)) - shade(round(t0 * 4))) <= 12, t0
     assert frames.plan(laceleaf_tools.video_frames, into="sampled").to_run == 0   # every sample is reused
 

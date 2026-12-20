@@ -109,6 +109,9 @@ def _frame_cite(unit: File | Clip, name: str, path: str, duration: float, t0: fl
     return cite
 
 
+_DEFAULT_QUALITY = 85
+
+
 def _frame_row(
     unit: File | Clip,
     name: str,
@@ -117,24 +120,28 @@ def _frame_row(
     frame: Any,
     t0: float,
     t1: float,
+    *,
+    quality: int = _DEFAULT_QUALITY,
 ) -> dict[str, Any] | None:
     t1 = min(t1, duration)
     if t1 <= t0:
         return None
     buffer = BytesIO()
-    frame.to_image().save(buffer, format="PNG")
+    frame.to_image().convert("RGB").save(buffer, format="JPEG", quality=quality)
     cite = _frame_cite(unit, name, path, duration, t0, t1)
     return {"key": f"{t0:.6f}", "t0": t0, "t1": t1, "cite": cite,
-            "image": unit.new_document(buffer.getvalue(), "frame.png", cite=cite)}
+            "image": unit.new_document(buffer.getvalue(), "frame.jpg", cite=cite)}
 
 
 @tool(columns={"t0": float, "t1": float, "image": Document})
-def video_frames(unit: File | Clip) -> Iterator[dict[str, Any]]:
-    """Over a video file, each displayed frame as a PNG, cited by the interval `[t0, t1)` it is on screen
+def video_frames(unit: File | Clip, *, quality: int = _DEFAULT_QUALITY) -> Iterator[dict[str, Any]]:
+    """Over a video file, each displayed frame as a JPEG, cited by the interval `[t0, t1)` it is on screen
     (seconds from the start of the file). Over a sample of `b.frames()` (or any clip), the frame on screen at
     the sample's time `t0`, cited by that whole display interval, which can reach past the sample; none when
     the video shows nothing then. A frame held over several samples is cited by each of them."""
     av = import_av()
+    if type(quality) is not int or not 1 <= quality <= 95:
+        raise LaceleafError("invalid_argument", f"quality must be a whole number from 1 to 95, not {quality!r}")
 
     if isinstance(unit, Clip):
         duration, path, name = unit.file_duration, unit.path, unit.file
@@ -147,9 +154,9 @@ def video_frames(unit: File | Clip) -> Iterator[dict[str, Any]]:
         cursor = _VideoCursor(media, stream)
         if isinstance(unit, Clip):
             hit = cursor.at(unit.t0)
-            if hit is not None and (out := _frame_row(unit, name, path, duration, *hit)) is not None:
+            if hit is not None and (out := _frame_row(unit, name, path, duration, *hit, quality=quality)) is not None:
                 yield out
             return
         for frame, t0, t1 in cursor.shown():
-            if (out := _frame_row(unit, name, path, duration, frame, t0, t1)) is not None:
+            if (out := _frame_row(unit, name, path, duration, frame, t0, t1, quality=quality)) is not None:
                 yield out
