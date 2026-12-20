@@ -641,28 +641,38 @@ async function queryConn(conn, sql, params = null, limit = Infinity) {
   return { columns: fields.map((f) => f.name), rows };
 }
 
-async function materializeDraftTable(conn, tableName, colOrder, colTypes, rows) {
-  await conn.query(`CREATE SCHEMA IF NOT EXISTS "_laceleaf_draft"`);
-  const qName = `"_laceleaf_draft".${quoteIdent(tableName)}`;
-  const tmpName = quoteIdent(`__laceleaf_tmp_draft_${tableName}`);
+async function insertRowsIntoTempTable(conn, tmpName, colOrder, colTypes, rows) {
   const colDefs = colOrder.map((col) => `${quoteIdent(col)} ${colTypes.get(col) || "VARCHAR"}`).join(", ");
   await conn.query(`CREATE OR REPLACE TEMP TABLE ${tmpName} (${colDefs})`);
-  try {
-    if (rows.length) {
-      const exprs = colOrder.map((col) => placeholderExpr(colTypes.get(col) || "VARCHAR")).join(", ");
-      const stmt = await conn.prepare(`INSERT INTO ${tmpName} VALUES (${exprs})`);
-      try {
-        for (const row of rows) {
-          const vals = colOrder.map((col) => prepareInsertParam(row[col], colTypes.get(col) || "VARCHAR"));
-          await stmt.query(...vals);
-        }
-      } finally {
-        await stmt.close();
+  if (rows.length) {
+    const exprs = colOrder.map((col) => placeholderExpr(colTypes.get(col) || "VARCHAR")).join(", ");
+    const stmt = await conn.prepare(`INSERT INTO ${tmpName} VALUES (${exprs})`);
+    try {
+      for (const row of rows) {
+        const vals = colOrder.map((col) => prepareInsertParam(row[col], colTypes.get(col) || "VARCHAR"));
+        await stmt.query(...vals);
       }
+    } finally {
+      await stmt.close();
     }
-    await conn.query(`CREATE OR REPLACE TABLE ${qName} AS SELECT * FROM ${tmpName}`);
-  } finally {
-    await conn.query(`DROP TABLE IF EXISTS ${tmpName}`).catch(() => {});
+  }
+}
+
+async function insertKeysIntoTempTable(conn, tmpName, keyCols, keyTypes, keyValues) {
+  const colDefs = keyCols.map((col, i) => `${quoteIdent(col)} ${keyTypes[i] || "VARCHAR"}`).join(", ");
+  await conn.query(`CREATE OR REPLACE TEMP TABLE ${tmpName} (${colDefs})`);
+  if (keyValues.length) {
+    const exprs = keyCols.map((_, i) => placeholderExpr(keyTypes[i] || "VARCHAR")).join(", ");
+    const stmt = await conn.prepare(`INSERT INTO ${tmpName} VALUES (${exprs})`);
+    try {
+      for (const kv of keyValues) {
+        const parts = keyCols.length === 1 ? [kv] : kv;
+        const vals = parts.map((v, i) => prepareInsertParam(v, keyTypes[i] || "VARCHAR"));
+        await stmt.query(...vals);
+      }
+    } finally {
+      await stmt.close();
+    }
   }
 }
 
@@ -689,9 +699,10 @@ async function publishedClient(base, manifest, options, manifestId = null) {
   const peerPatches = new Map();
   const watchListeners = new Set();
   const baseRelations = new Set();
-  const baseTableCache = new Map();
+  const baseSchemaCache = new Map();
   const activeDraftTables = new Set();
   const rewiredViews = new Set();
+  let stageCounter = 0;
   let draftRevision = 0;
   let dbPromise = null;
 
@@ -735,25 +746,48 @@ async function publishedClient(base, manifest, options, manifestId = null) {
     return null;
   }
 
-  async function loadBaseTableOnConn(conn, tableName) {
-    if (baseTableCache.has(tableName)) {
-      return baseTableCache.get(tableName);
+  async function loadBaseSchemaOnConn(conn, tableName) {
+    if (baseSchemaCache.has(tableName)) {
+      return baseSchemaCache.get(tableName);
     }
     const baseRef = `"_laceleaf_base".${quoteIdent(tableName)}`;
     const desc = await queryConn(conn, `DESCRIBE ${baseRef}`);
     const colOrder = desc.rows.map((r) => String(r[0]));
     const colTypes = new Map(desc.rows.map((r) => [String(r[0]), String(r[1])]));
-    const data = await queryConn(conn, `SELECT * FROM ${baseRef}`);
-    const rows = data.rows.map((arr) => {
-      const obj = {};
-      for (let idx = 0; idx < data.columns.length; idx++) {
-        obj[data.columns[idx]] = arr[idx];
-      }
-      return obj;
-    });
-    const entry = { colOrder, colTypes, rows };
-    baseTableCache.set(tableName, entry);
+    const entry = { colOrder, colTypes };
+    baseSchemaCache.set(tableName, entry);
     return entry;
+  }
+
+  async function loadBaseRowsForKeysOnConn(conn, tableName, keyCols, keyValues) {
+    const schema = await loadBaseSchemaOnConn(conn, tableName);
+    const byKey = new Map();
+    if (!keyValues.length) {
+      return { schema, byKey };
+    }
+    const keyTypes = keyCols.map((col) => schema.colTypes.get(col) || "VARCHAR");
+    const tmpKeys = quoteIdent(`__laceleaf_tmp_lookup_${++stageCounter}`);
+    try {
+      await insertKeysIntoTempTable(conn, tmpKeys, keyCols, keyTypes, keyValues);
+      const joinCond = keyCols
+        .map((col) => `b.${quoteIdent(col)} IS NOT DISTINCT FROM k.${quoteIdent(col)}`)
+        .join(" AND ");
+      const data = await queryConn(
+        conn,
+        `SELECT b.* FROM "_laceleaf_base".${quoteIdent(tableName)} b JOIN ${tmpKeys} k ON ${joinCond}`,
+      );
+      for (const arr of data.rows) {
+        const obj = {};
+        for (let idx = 0; idx < data.columns.length; idx++) {
+          obj[data.columns[idx]] = arr[idx];
+        }
+        const ck = canonicalKey(extractKeyFromRow(obj, keyCols));
+        byKey.set(ck, obj);
+      }
+    } finally {
+      await conn.query(`DROP TABLE IF EXISTS ${tmpKeys}`).catch(() => {});
+    }
+    return { schema, byKey };
   }
 
   function computeDependentViews(editedTablesSet) {
@@ -803,8 +837,10 @@ async function publishedClient(base, manifest, options, manifestId = null) {
     return ordered;
   }
 
-  async function writeDraftEditsAndViews(conn) {
-    const rawEdits = draftStore ? await draftStore.loadEdits(editionId) : [];
+  async function writeDraftEditsAndViews(conn, overrideEdits = null) {
+    const rawEdits = overrideEdits !== null
+      ? overrideEdits
+      : (draftStore ? await draftStore.loadEdits(editionId) : []);
     const collapsed = collapseTableEdits(rawEdits);
     const editsByTable = new Map();
     for (const edit of collapsed) {
@@ -817,106 +853,190 @@ async function publishedClient(base, manifest, options, manifestId = null) {
     }
     const nextDraftTables = new Set(editsByTable.keys());
 
-    // Restore any tables that are no longer edited
-    for (const table of [...activeDraftTables]) {
-      if (!nextDraftTables.has(table)) {
-        if (baseRelations.has(table)) {
-          await conn.query(
-            `CREATE OR REPLACE VIEW ${sqlRef(table)} AS SELECT * FROM "_laceleaf_base".${quoteIdent(table)}`,
-          );
-        } else {
-          await conn.query(`DROP VIEW IF EXISTS ${sqlRef(table)}`);
+    // Phase 1: Stage and validate ALL candidate edited tables in TEMP tables before mutating any draft table or view.
+    const staged = [];
+    const tempTables = [];
+    try {
+      for (const [table, entries] of editsByTable.entries()) {
+        const keyCols = entries[0].key;
+        const hasBase = baseRelations.has(table);
+        const touchedKeysMap = new Map();
+        for (const edit of entries) {
+          for (const dk of edit.delete_keys) {
+            const ck = canonicalKey(dk);
+            if (!touchedKeysMap.has(ck)) touchedKeysMap.set(ck, dk);
+          }
+          for (const editRow of edit.rows) {
+            const kv = extractKeyFromRow(editRow, keyCols);
+            const ck = canonicalKey(kv);
+            if (!touchedKeysMap.has(ck)) touchedKeysMap.set(ck, kv);
+          }
         }
-        await conn.query(`DROP TABLE IF EXISTS "_laceleaf_draft".${quoteIdent(table)}`).catch(() => {});
-        activeDraftTables.delete(table);
-      }
-    }
+        const touchedKeyValues = [...touchedKeysMap.values()];
 
-    // Materialize each currently edited table into "_laceleaf_draft"
-    for (const [table, entries] of editsByTable.entries()) {
-      const keyCols = entries[0].key;
-      const hasBase = baseRelations.has(table);
-      const baseData = hasBase ? await loadBaseTableOnConn(conn, table) : null;
-      const baseColOrder = baseData ? [...baseData.colOrder] : [];
-      const colTypes = baseData ? new Map(baseData.colTypes) : new Map();
-      const rowMap = new Map();
-      if (baseData) {
-        for (const baseRow of baseData.rows) {
-          const ck = canonicalKey(extractKeyFromRow(baseRow, keyCols));
-          rowMap.set(ck, { ...baseRow });
+        let baseSchema = null;
+        const rowMap = new Map();
+        if (hasBase) {
+          const loaded = await loadBaseRowsForKeysOnConn(conn, table, keyCols, touchedKeyValues);
+          baseSchema = loaded.schema;
+          for (const [ck, baseRow] of loaded.byKey.entries()) {
+            rowMap.set(ck, { ...baseRow });
+          }
         }
-      }
-      let localSeq = 1;
-      const hasUnitRefCol = colTypes.has("unit_ref");
-      for (const edit of entries) {
-        for (const dk of edit.delete_keys) {
-          rowMap.delete(canonicalKey(dk));
-        }
-        for (const editRow of edit.rows) {
-          const ck = canonicalKey(extractKeyFromRow(editRow, keyCols));
-          const existing = rowMap.get(ck);
-          if (edit.partial && existing) {
-            rowMap.set(ck, { ...existing, ...editRow });
-          } else {
-            const nextRow = { ...editRow };
-            if (hasUnitRefCol && nextRow.unit_ref === undefined) {
-              nextRow.unit_ref = existing?.unit_ref ?? `${table}:draft.${localSeq++}`;
+
+        const baseColOrder = baseSchema ? [...baseSchema.colOrder] : [];
+        const colTypes = baseSchema ? new Map(baseSchema.colTypes) : new Map();
+        const hasUnitRefCol = colTypes.has("unit_ref");
+        let localSeq = 1;
+        for (const edit of entries) {
+          for (const dk of edit.delete_keys) {
+            rowMap.delete(canonicalKey(dk));
+          }
+          for (const editRow of edit.rows) {
+            const ck = canonicalKey(extractKeyFromRow(editRow, keyCols));
+            const existing = rowMap.get(ck);
+            if (edit.partial && existing) {
+              rowMap.set(ck, { ...existing, ...editRow });
+            } else {
+              const nextRow = { ...editRow };
+              if (hasUnitRefCol && nextRow.unit_ref === undefined) {
+                nextRow.unit_ref = existing?.unit_ref ?? `${table}:draft.${localSeq++}`;
+              }
+              rowMap.set(ck, nextRow);
             }
-            rowMap.set(ck, nextRow);
           }
         }
-      }
 
-      const mergedRows = [...rowMap.values()];
-      const colOrder = [...baseColOrder];
-      const seenCols = new Set(colOrder);
-      for (const row of mergedRows) {
-        for (const col of Object.keys(row)) {
-          if (!seenCols.has(col)) {
-            seenCols.add(col);
-            colOrder.push(col);
+        const upsertRows = [...rowMap.values()];
+        const colOrder = [...baseColOrder];
+        const seenCols = new Set(colOrder);
+        for (const row of upsertRows) {
+          for (const col of Object.keys(row)) {
+            if (!seenCols.has(col)) {
+              seenCols.add(col);
+              colOrder.push(col);
+            }
           }
         }
-      }
-      if (colOrder.length === 0) {
-        for (const col of keyCols) {
-          if (!seenCols.has(col)) {
-            seenCols.add(col);
-            colOrder.push(col);
+        if (colOrder.length === 0) {
+          for (const col of keyCols) {
+            if (!seenCols.has(col)) {
+              seenCols.add(col);
+              colOrder.push(col);
+            }
           }
         }
-      }
-      for (const col of colOrder) {
-        if (!colTypes.has(col)) {
-          colTypes.set(col, inferSqlType(col, mergedRows));
+        for (const col of colOrder) {
+          if (!colTypes.has(col)) {
+            colTypes.set(col, inferSqlType(col, upsertRows));
+          }
         }
-      }
 
-      await materializeDraftTable(conn, table, colOrder, colTypes, mergedRows);
-      const target = sqlRef(table);
-      await conn.query(`CREATE SCHEMA IF NOT EXISTS ${target.slice(0, target.indexOf('"."') + 1)}`);
-      await conn.query(`CREATE OR REPLACE VIEW ${target} AS SELECT * FROM "_laceleaf_draft".${quoteIdent(table)}`);
-      activeDraftTables.add(table);
-    }
+        const id = ++stageCounter;
+        const tmpRows = quoteIdent(`__laceleaf_stage_rows_${id}`);
+        tempTables.push(tmpRows);
+        await insertRowsIntoTempTable(conn, tmpRows, colOrder, colTypes, upsertRows);
 
-    // Re-wire dependent views (transitive closure in topological order) and restore un-affected views
-    const dependentViews = computeDependentViews(nextDraftTables);
-    const nextRewiredSet = new Set(dependentViews.map((v) => v.name));
-    for (const viewName of [...rewiredViews]) {
-      if (!nextRewiredSet.has(viewName)) {
-        if (baseRelations.has(viewName)) {
-          await conn.query(
-            `CREATE OR REPLACE VIEW ${sqlRef(viewName)} AS SELECT * FROM "_laceleaf_base".${quoteIdent(viewName)}`,
+        let tmpTouched = null;
+        if (hasBase) {
+          tmpTouched = quoteIdent(`__laceleaf_stage_touched_${id}`);
+          tempTables.push(tmpTouched);
+          const keyTypes = keyCols.map((col) => colTypes.get(col) || "VARCHAR");
+          await insertKeysIntoTempTable(conn, tmpTouched, keyCols, keyTypes, touchedKeyValues);
+          const joinCond = keyCols
+            .map((col) => `b.${quoteIdent(col)} IS NOT DISTINCT FROM t.${quoteIdent(col)}`)
+            .join(" AND ");
+          // Verify UNION ALL BY NAME binds cleanly against "_laceleaf_base" before committing.
+          await queryConn(
+            conn,
+            `SELECT * FROM (`
+            + `SELECT b.* FROM "_laceleaf_base".${quoteIdent(table)} b `
+            + `WHERE NOT EXISTS (SELECT 1 FROM ${tmpTouched} t WHERE ${joinCond}) `
+            + `UNION ALL BY NAME SELECT * FROM ${tmpRows}`
+            + `) LIMIT 0`,
           );
         }
-        rewiredViews.delete(viewName);
+
+        staged.push({ table, keyCols, hasBase, tmpRows, tmpTouched });
       }
-    }
-    for (const { name, sql } of dependentViews) {
-      const target = sqlRef(name);
-      await conn.query(`CREATE SCHEMA IF NOT EXISTS ${target.slice(0, target.indexOf('"."') + 1)}`);
-      await conn.query(`CREATE OR REPLACE VIEW ${target} AS ${sql}`);
-      rewiredViews.add(name);
+
+      // Phase 2: All candidate tables validated cleanly; commit to "_laceleaf_draft" and re-wire views.
+      try {
+        if (staged.length > 0) {
+          await conn.query(`CREATE SCHEMA IF NOT EXISTS "_laceleaf_draft"`);
+        }
+
+        for (const table of [...activeDraftTables]) {
+          if (!nextDraftTables.has(table)) {
+            if (baseRelations.has(table)) {
+              await conn.query(
+                `CREATE OR REPLACE VIEW ${sqlRef(table)} AS SELECT * FROM "_laceleaf_base".${quoteIdent(table)}`,
+              );
+            } else {
+              await conn.query(`DROP VIEW IF EXISTS ${sqlRef(table)}`);
+            }
+            await conn.query(`DROP TABLE IF EXISTS "_laceleaf_draft".${quoteIdent(table)}`).catch(() => {});
+            await conn.query(`DROP TABLE IF EXISTS "_laceleaf_draft".${quoteIdent(`${table}__rows`)}`).catch(() => {});
+            await conn.query(`DROP TABLE IF EXISTS "_laceleaf_draft".${quoteIdent(`${table}__touched`)}`).catch(() => {});
+            activeDraftTables.delete(table);
+          }
+        }
+
+        for (const item of staged) {
+          const { table, keyCols, hasBase, tmpRows, tmpTouched } = item;
+          const target = sqlRef(table);
+          await conn.query(`CREATE SCHEMA IF NOT EXISTS ${target.slice(0, target.indexOf('"."') + 1)}`);
+          if (hasBase) {
+            const rowsTbl = `"_laceleaf_draft".${quoteIdent(`${table}__rows`)}`;
+            const touchedTbl = `"_laceleaf_draft".${quoteIdent(`${table}__touched`)}`;
+            await conn.query(`CREATE OR REPLACE TABLE ${rowsTbl} AS SELECT * FROM ${tmpRows}`);
+            await conn.query(`CREATE OR REPLACE TABLE ${touchedTbl} AS SELECT * FROM ${tmpTouched}`);
+            const joinCond = keyCols
+              .map((col) => `b.${quoteIdent(col)} IS NOT DISTINCT FROM t.${quoteIdent(col)}`)
+              .join(" AND ");
+            await conn.query(
+              `CREATE OR REPLACE VIEW ${target} AS `
+              + `SELECT b.* FROM "_laceleaf_base".${quoteIdent(table)} b `
+              + `WHERE NOT EXISTS (SELECT 1 FROM ${touchedTbl} t WHERE ${joinCond}) `
+              + `UNION ALL BY NAME SELECT * FROM ${rowsTbl}`,
+            );
+          } else {
+            const draftTbl = `"_laceleaf_draft".${quoteIdent(table)}`;
+            await conn.query(`CREATE OR REPLACE TABLE ${draftTbl} AS SELECT * FROM ${tmpRows}`);
+            await conn.query(`CREATE OR REPLACE VIEW ${target} AS SELECT * FROM ${draftTbl}`);
+          }
+          activeDraftTables.add(table);
+        }
+
+        // Re-wire dependent views (transitive closure in topological order) and restore un-affected views
+        const dependentViews = computeDependentViews(nextDraftTables);
+        const nextRewiredSet = new Set(dependentViews.map((v) => v.name));
+        for (const viewName of [...rewiredViews]) {
+          if (!nextRewiredSet.has(viewName)) {
+            if (baseRelations.has(viewName)) {
+              await conn.query(
+                `CREATE OR REPLACE VIEW ${sqlRef(viewName)} AS SELECT * FROM "_laceleaf_base".${quoteIdent(viewName)}`,
+              );
+            }
+            rewiredViews.delete(viewName);
+          }
+        }
+        for (const { name, sql } of dependentViews) {
+          const target = sqlRef(name);
+          await conn.query(`CREATE SCHEMA IF NOT EXISTS ${target.slice(0, target.indexOf('"."') + 1)}`);
+          await conn.query(`CREATE OR REPLACE VIEW ${target} AS ${sql}`);
+          rewiredViews.add(name);
+        }
+      } catch (err) {
+        if (overrideEdits !== null) {
+          await writeDraftEditsAndViews(conn, null).catch(() => {});
+        }
+        throw err;
+      }
+    } finally {
+      for (const tmp of tempTables) {
+        await conn.query(`DROP TABLE IF EXISTS ${tmp}`).catch(() => {});
+      }
     }
   }
 
@@ -1155,6 +1275,12 @@ async function publishedClient(base, manifest, options, manifestId = null) {
             `${JSON.stringify(table)} is a ${JSON.stringify(relDesc.policy)} relation, not a keyed table`,
           );
         }
+        if (!Array.isArray(relDesc.keys) || relDesc.keys.length === 0) {
+          throw makeClientError(
+            "invalid_argument",
+            `table ${JSON.stringify(table)} has no key, so rows cannot be saved or deleted by key`,
+          );
+        }
       }
       if (typeof partial !== "boolean") {
         throw makeClientError("invalid_argument", `partial must be a boolean, not ${JSON.stringify(partial)}`);
@@ -1205,17 +1331,14 @@ async function publishedClient(base, manifest, options, manifestId = null) {
         if (!touched.has(ck)) touched.set(ck, dk);
       }
 
-      // Capture published base unit_refs and existing base keys
-      let baseData = null;
-      if (web.relations?.[table]) {
-        baseData = await runConnTask((conn) => loadBaseTableOnConn(conn, table));
-      }
+      // Capture published base unit_refs and existing keys ONLY for touched keys (O(touched), not full table).
+      const touchedKeyValues = [...touched.values()];
       const baseUnitRefByKey = new Map();
       const effectiveKeys = new Set();
-      if (baseData) {
-        const hasUnitRef = baseData.colTypes.has("unit_ref");
-        for (const baseRow of baseData.rows) {
-          const ck = canonicalKey(extractKeyFromRow(baseRow, resolvedKey));
+      if (web.relations?.[table]) {
+        const loaded = await runConnTask((conn) => loadBaseRowsForKeysOnConn(conn, table, resolvedKey, touchedKeyValues));
+        const hasUnitRef = loaded.schema.colTypes.has("unit_ref");
+        for (const [ck, baseRow] of loaded.byKey.entries()) {
           effectiveKeys.add(ck);
           baseUnitRefByKey.set(ck, hasUnitRef && baseRow.unit_ref != null ? String(baseRow.unit_ref) : null);
         }
@@ -1269,8 +1392,22 @@ async function publishedClient(base, manifest, options, manifestId = null) {
         defaultReviewer,
         editedAt,
       );
-      await draftStore.appendEdit(editionId, entry);
-      await syncDraftTables();
+
+      // Validate and apply the candidate overlay in DuckDB-WASM BEFORE persisting to draftStore.
+      // If materialization fails (e.g. type conversion error), nothing is persisted and existing drafts stay intact.
+      const candidateEdits = [...existingEdits, entry];
+      const appliedInDuckDb = Boolean(dbPromise || web.relations?.[table]);
+      if (appliedInDuckDb) {
+        await runConnTask((conn) => writeDraftEditsAndViews(conn, candidateEdits));
+      }
+      try {
+        await draftStore.appendEdit(editionId, entry);
+      } catch (err) {
+        if (appliedInDuckDb) {
+          await syncDraftTables().catch(() => {});
+        }
+        throw err;
+      }
       notifyDraftChange();
       return { local: true, inserted, updated, deleted, entry };
     },

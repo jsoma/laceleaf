@@ -726,6 +726,7 @@ def _assert_node_drafts_results(res: dict, edition_1: str) -> None:
     assert res["roEditionIsManifest"] is True and res["roEditionId"] == edition_1
     assert res["roReviewErr"]["code"] == "read_only" and res["roSaveErr"]["code"] == "read_only"
     assert res["policyErr"]["code"] == "policy_violation"
+    assert res["keylessErr"]["code"] == "invalid_argument"
     assert res["keyDiffersErr"]["code"] == "key_differs"
     assert res["missingKeyErr"]["code"] == "invalid_argument"
 
@@ -776,6 +777,7 @@ def test_published_client_local_drafts_in_node(tmp_path: Path) -> None:
         "relations": {
             "found": {"name": "found", "kind": "layer", "policy": "derived", "keys": [], "dependencies": []},
             "people": {"name": "people", "kind": "table", "policy": "keyed", "keys": ["id"], "dependencies": []},
+            "keyless": {"name": "keyless", "kind": "table", "policy": "keyed", "keys": [], "dependencies": []},
         },
         "read": {},
         "web": {},
@@ -812,8 +814,9 @@ def test_published_client_local_drafts_in_node(tmp_path: Path) -> None:
     const watchEvents = [];
     const stopWatch = client.watch((rev) => watchEvents.push(rev));
 
-    // Reject save on non-keyed derived layer, wrong key, and missing key on brand-new table
+    // Reject save on non-keyed derived layer, existing keyless table, wrong key, and missing key on brand-new table
     const policyErr = await captureAsyncErr(() => client.save("found", [{ id: 1 }]));
+    const keylessErr = await captureAsyncErr(() => client.save("keyless", [{ id: 1 }], { key: "id" }));
     const keyDiffersErr = await captureAsyncErr(() => client.save("people", [{ other: 1 }], { key: "other" }));
     const missingKeyErr = await captureAsyncErr(() => client.save("brand_new", [{ id: 1 }]));
 
@@ -872,6 +875,7 @@ def test_published_client_local_drafts_in_node(tmp_path: Path) -> None:
       roReviewErr,
       roSaveErr,
       policyErr,
+      keylessErr,
       keyDiffersErr,
       missingKeyErr,
       kind: client.kind,
@@ -1179,9 +1183,10 @@ window.__runEditsPhase1 = async () => {
   const client = await connect("./pub/", { localDrafts: true, reviewer: "alice" });
   await client.clearDrafts();
 
-  // Policy checks on non-keyed relations
+  // Policy & keyless checks on existing relations
   const derivedErr = await captureErr(() => client.save("items", [{ unit_ref: "x" }]));
   const viewErr = await captureErr(() => client.save("labeled_items", [{ page: 1 }]));
+  const keylessErr = await captureErr(() => client.save("keyless", [{ id: 1, note: "bad" }], { key: "id" }));
 
   // Snapshot base state through dependent views before editing
   const basePeople = await client.query('SELECT id, name, role, unit_ref FROM "people" ORDER BY id');
@@ -1190,15 +1195,28 @@ window.__runEditsPhase1 = async () => {
 
   // Perform local table edits: partial update id=1, delete id=2, insert id=3, insert+delete id=99 (no-op)
   const s1 = await client.save("people", [{ id: 1, name: "Alice Updated" }], { partial: true });
-  const s2 = await client.save("people", [{ id: 3, name: "Carol", role: "Editor" }]);
+  const s2 = await client.save("people", [{ id: 3, name: "Carol", role: "Editor", age: 35 }]);
   const s3 = await client.save("people", [], { deleteKeys: [2] });
-  await client.save("people", [{ id: 99, name: "Transient", role: "Temp" }]);
+  await client.save("people", [{ id: 99, name: "Transient", role: "Temp", age: 20 }]);
   await client.save("people", [], { deleteKeys: [99] });
 
-  // Immediately verify table + direct dependent view + transitive dependent view!
-  const afterPeople = await client.query('SELECT id, name, role FROM "people" ORDER BY id');
+  // Failed materialization must NOT persist to draftStore, leak into exportPatch, or corrupt existing drafts
+  const badColTypeErr = await captureErr(() =>
+    client.save("people", [{ id: 1, age: "not-an-int" }], { partial: true }),
+  );
+  const badKeyTypeErr = await captureErr(() =>
+    client.save("people", [{ id: "not-an-int", name: "Broken", role: "Bad", age: 1 }]),
+  );
+
+  // Immediately verify table + direct dependent view + transitive dependent view still reflect valid drafts!
+  const afterPeople = await client.query('SELECT id, name, role, age FROM "people" ORDER BY id');
   const afterLabeled = await client.query('SELECT page, person_name, role FROM "labeled_items" ORDER BY page');
   const afterSummary = await client.query('SELECT page, person_name, role FROM "labeled_summary" ORDER BY page');
+
+  // Reopen a fresh client right now (same edition) to verify rejected edits never polluted IndexedDB
+  const freshClient = await connect("./pub/", { localDrafts: true, reviewer: "alice" });
+  const freshPeople = await freshClient.query('SELECT id, name, role, age FROM "people" ORDER BY id');
+  const freshLabeled = await freshClient.query('SELECT page, person_name, role FROM "labeled_items" ORDER BY page');
 
   // Review a done unit, a nothing_found unit (expected_results_sig === ""), and an item row (null)
   const statusRows = await client.query('SELECT unit_ref, state, results_sig, page FROM "items_status" ORDER BY page');
@@ -1218,6 +1236,9 @@ window.__runEditsPhase1 = async () => {
     roSaveErr,
     derivedErr,
     viewErr,
+    keylessErr,
+    badColTypeErr,
+    badKeyTypeErr,
     basePeople: basePeople.rows,
     baseLabeled: baseLabeled.rows,
     baseSummary: baseSummary.rows,
@@ -1227,6 +1248,8 @@ window.__runEditsPhase1 = async () => {
     afterPeople: afterPeople.rows,
     afterLabeled: afterLabeled.rows,
     afterSummary: afterSummary.rows,
+    freshPeople: freshPeople.rows,
+    freshLabeled: freshLabeled.rows,
     doneUnit,
     emptyUnit,
     itemRowRef,
@@ -1333,6 +1356,9 @@ def _assert_edits_e2e_results(p1: dict, p2: dict, p3: dict, ed1: str, ed2: str) 
     assert p1["roSaveErr"]["code"] == "read_only"
     assert p1["derivedErr"]["code"] == "policy_violation"
     assert p1["viewErr"]["code"] == "policy_violation"
+    assert p1["keylessErr"]["code"] == "invalid_argument"
+    assert p1["badColTypeErr"] is not None and p1["badColTypeErr"]["message"]
+    assert p1["badKeyTypeErr"] is not None and p1["badKeyTypeErr"]["message"]
 
     assert p1["baseLabeled"] == [[1, "Alice", "Reporter"], [2, "Bob", "Analyst"]]
     assert p1["baseSummary"] == [[1, "Alice", "Reporter"], [2, "Bob", "Analyst"]]
@@ -1340,9 +1366,11 @@ def _assert_edits_e2e_results(p1: dict, p2: dict, p3: dict, ed1: str, ed2: str) 
     assert p1["s2"] == {"local": True, "inserted": 1, "updated": 0, "deleted": 0}
     assert p1["s3"] == {"local": True, "inserted": 0, "updated": 0, "deleted": 1}
 
-    assert p1["afterPeople"] == [[1, "Alice Updated", "Reporter"], [3, "Carol", "Editor"]]
+    assert p1["afterPeople"] == [[1, "Alice Updated", "Reporter", 31], [3, "Carol", "Editor", 35]]
     assert p1["afterLabeled"] == [[1, "Alice Updated", "Reporter"], [2, None, None]]
     assert p1["afterSummary"] == [[1, "Alice Updated", "Reporter"], [2, None, None]]
+    assert p1["freshPeople"] == p1["afterPeople"]
+    assert p1["freshLabeled"] == p1["afterLabeled"]
 
     assert p1["doneUnit"][2] and p1["revDoneSig"] == p1["doneUnit"][2]
     assert p1["revEmptySig"] == ""
@@ -1355,7 +1383,7 @@ def _assert_edits_e2e_results(p1: dict, p2: dict, p3: dict, ed1: str, ed2: str) 
     base_ref_by_id = {row[0]: row[3] for row in p1["basePeople"]}
     assert [e["partial"] for e in exported["edits"]] == [False, True]
     assert exported["edits"][0]["table"] == "people"
-    assert exported["edits"][0]["rows"] == [{"id": 3, "name": "Carol", "role": "Editor"}]
+    assert exported["edits"][0]["rows"] == [{"id": 3, "name": "Carol", "role": "Editor", "age": 35}]
     assert exported["edits"][0]["delete_keys"] == [2]
     assert exported["edits"][0]["expected_unit_refs"] == [[3, None], [2, base_ref_by_id[2]]]
     assert exported["edits"][1]["table"] == "people"
@@ -1398,11 +1426,12 @@ def test_published_client_table_edits_views_and_republish_e2e(tmp_path: Path) ->
     b.add_table(
         "people",
         [
-            {"id": 1, "name": "Alice", "role": "Reporter"},
-            {"id": 2, "name": "Bob", "role": "Analyst"},
+            {"id": 1, "name": "Alice", "role": "Reporter", "age": 31},
+            {"id": 2, "name": "Bob", "role": "Analyst", "age": 42},
         ],
         key="id",
     )
+    b.add_table("keyless", [{"id": 1, "note": "a"}])
     b.add_files("docs", [pdf], root=tmp_path)
     b.run(find_vendor, over=b.pages("docs"), into="items")
     b.save_view(
@@ -1425,7 +1454,7 @@ def test_published_client_table_edits_views_and_republish_e2e(tmp_path: Path) ->
 
         def do_POST(self) -> None:
             if self.path == "/__republish":
-                b.add_table("people", [{"id": 4, "name": "Dave", "role": "Desk"}], key="id")
+                b.add_table("people", [{"id": 4, "name": "Dave", "role": "Desk", "age": 50}], key="id")
                 ed2 = b.publish((site / "pub").as_uri())["edition"]
                 ed2_box.append(ed2)
                 body = json.dumps({"edition": ed2}).encode("utf-8")
