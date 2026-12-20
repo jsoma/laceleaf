@@ -1062,7 +1062,7 @@ def test_cluster_requires_threshold_and_rejects_ambiguous_auto_args(b: laceleaf.
             b["vecs"].run(tt.cluster(**bad_kwargs), into="missing_thr", strict=True)
         assert exc.value.code == "invalid_argument"
         msg = str(exc.value)
-        assert "threshold=" in msg and "0.3" in msg and "0.8" in msg and "center=True" in msg
+        assert "threshold=" in msg and "0 to 2" in msg and "for faces" not in msg and "voiceprints" not in msg
 
     with pytest.raises(laceleaf.LaceleafError) as exc:
         b["vecs"].run(tt.cluster(k=3, threshold=0.3), into="ambiguous", strict=True)

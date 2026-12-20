@@ -102,10 +102,7 @@ AUTO_KMEANS_THRESHOLD = AUTO_DBSCAN_THRESHOLD
 
 _PAGE_MODES = ("all", "first", "mean")
 _METHODS = ("auto", "agglomerative", "dbscan", "kmeans")
-_THRESHOLD_HELP = (
-    "threshold= is required (cosine distance 0..2, e.g. 0.3 for voiceprints, "
-    "0.4-0.5 for faces, or 0.8 with center=True for page_fingerprint)"
-)
+_THRESHOLD_HELP = "threshold= is required (cosine distance from 0 to 2)"
 
 
 _CHUNK = 1024   # rows per block of pairwise distances: memory is _CHUNK x n, never n x n
