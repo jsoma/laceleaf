@@ -128,6 +128,7 @@ def review(
     note: str = "",
     reviewer: str = "",
     sample: str | None = None,
+    reviewed_at: str | None = None,
 ) -> int:
     names = _check_layer(b, layer)
     if verdict not in VERDICTS:
@@ -173,7 +174,7 @@ def review(
         "item_group": _item_group(b, names, layer, str(unit), item, aspect, reviewer), "aspect": aspect, "verdict": verdict, "note": note,
         "reviewer": reviewer, "seen": seen, "seen_row": seen_row, "seen_key": seen_key, "unit_rows": unit_rows,
         "row_copies": row_copies, "results_sig": results_sig, "state": state, "made_by": made_by, "fn": fn,
-        "run_sig": run_sig, "sample": sample, "reviewed_at": _now(),
+        "run_sig": run_sig, "sample": sample, "reviewed_at": reviewed_at or _now(),
     }
     b.add_table(REVIEWS, [row], key="review_id", sequence="review_id", types=_REVIEW_TYPES)
     ensure_view(b, layer)
@@ -437,3 +438,66 @@ def reviewed_units(b: Bucket, layer: str, sample: str | None = None) -> list[str
         return []
     rows = b.sql(f"SELECT DISTINCT unit FROM ({view_sql(layer)}) WHERE match IN ('current', 'carried') ORDER BY unit").fetchall()
     return [str(r[0]) for r in rows]
+
+
+PATCH_FORMAT = "laceleaf-patch@1"
+
+
+def export_patch(b: Bucket, layer: str | None = None, reviewer: str | None = None) -> dict[str, Any]:
+    """Each reviewer's latest verdict per (layer, target, aspect) as a `laceleaf-patch@1` dict."""
+    entries: list[dict[str, Any]] = []
+    if REVIEWS in b.names():
+        where, params = [], []
+        for col, value in (("layer", layer), ("reviewer", reviewer)):
+            if value is not None:
+                where.append(f"{col} = ?")
+                params.append(value)
+        rows = b.sql(
+            f"SELECT layer, CASE WHEN item <> '' THEN item ELSE unit END, verdict, aspect, note, reviewer, sample, reviewed_at "
+            f"FROM {q(REVIEWS)} {'WHERE ' + ' AND '.join(where) if where else ''} "
+            "QUALIFY row_number() OVER (PARTITION BY layer, unit, item, aspect, reviewer ORDER BY review_id DESC) = 1 "
+            "ORDER BY review_id",
+            params=params,
+        ).fetchall()
+        keys = ("layer", "target", "verdict", "aspect", "note", "reviewer", "sample", "reviewed_at")
+        entries = [dict(zip(keys, r, strict=True)) for r in rows]
+    return {"format": PATCH_FORMAT, "base_edition": None, "reviewer": reviewer or "", "created_at": _now(), "reviews": entries}
+
+
+def _latest(b: Bucket, e: Mapping[str, Any]) -> tuple[str, str] | None:
+    if REVIEWS not in b.names():
+        return None
+    got = b.sql(
+        f"SELECT verdict, note FROM {q(REVIEWS)} WHERE layer = ? AND aspect = ? AND reviewer = ? "
+        "AND (item = ? OR (item = '' AND unit = ?)) ORDER BY review_id DESC LIMIT 1",
+        params=[e["layer"], e["aspect"], e["reviewer"], e["target"], e["target"]],
+    ).fetchone()
+    return (str(got[0]), str(got[1])) if got else None
+
+
+def apply_patch(b: Bucket, patch: Mapping[str, Any]) -> dict[str, Any]:
+    """Replay a `laceleaf-patch@1` dict's verdicts; ones already current for that reviewer are skipped."""
+    if not isinstance(patch, Mapping) or patch.get("format") != PATCH_FORMAT or not isinstance(patch.get("reviews"), list):
+        raise LaceleafError("invalid_argument", f"a patch is a {PATCH_FORMAT} object with a reviews list")
+    default = patch.get("reviewer") or ""
+    applied = skipped = 0
+    unmatched: list[dict[str, Any]] = []
+    for raw in patch["reviews"]:
+        if not isinstance(raw, Mapping):
+            raise LaceleafError("invalid_argument", f"each patch review is an object, not {raw!r}")
+        e: dict[str, Any] = {"layer": raw.get("layer"), "target": raw.get("target"), "verdict": raw.get("verdict"),
+             "aspect": raw.get("aspect") or "", "note": raw.get("note") or "",
+             "reviewer": raw.get("reviewer") if raw.get("reviewer") is not None else default}
+        if _latest(b, e) == (e["verdict"], e["note"]):
+            skipped += 1
+            continue
+        try:
+            review(b, e["layer"], e["target"], e["verdict"], aspect=e["aspect"], note=e["note"], reviewer=e["reviewer"],
+                   sample=raw.get("sample"), reviewed_at=raw.get("reviewed_at") or None)
+        except LaceleafError as err:
+            if err.code not in ("not_found", "invalid_argument"):
+                raise
+            unmatched.append({**e, "error": str(err)})
+            continue
+        applied += 1
+    return {"applied": applied, "skipped": skipped, "unmatched": unmatched}

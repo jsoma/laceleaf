@@ -11,6 +11,7 @@ import copy
 import dataclasses
 import difflib
 import hashlib
+import json
 import math
 import numbers
 import shutil
@@ -1498,6 +1499,29 @@ class Bucket:
         """
         self.writable()
         return reviews_mod.sample(self, layer, n, seed=seed, name=name)
+
+    def export_reviews(self, layer: str | None = None, *, reviewer: str | None = None) -> dict[str, Any]:
+        """Return each reviewer's latest verdicts as a `laceleaf-patch@1` dict for `apply_patch()` elsewhere.
+
+        `layer` and `reviewer` narrow the export. `json.dump` the result to share it as a file; `laceleaf-client.js`
+        writes the same format from a published page.
+        """
+        return reviews_mod.export_patch(self, layer, reviewer)
+
+    def apply_patch(self, patch: Mapping[str, Any] | str | Path) -> dict[str, Any]:
+        """Record the verdicts in a `laceleaf-patch@1` dict or JSON file under each entry's `reviewer`.
+
+        Returns `{"applied", "skipped", "unmatched"}`: verdicts already current for that reviewer are skipped, and
+        targets this bucket does not have are listed in `unmatched` with the reason. Disagreements between reviewers
+        then show as `outcome = 'disputed'` in `<layer>_reviews`.
+        """
+        self.writable()
+        if isinstance(patch, (str, Path)):
+            try:
+                patch = json.loads(Path(patch).read_text(encoding="utf-8"))
+            except (OSError, ValueError) as e:
+                raise LaceleafError("invalid_argument", f"cannot read the patch {str(patch)!r}: {e}") from e
+        return reviews_mod.apply_patch(self, patch)  # type: ignore[arg-type]
 
     def scorecard(self, layer: str) -> Relation:
         """Review counts for `layer` per tool version (`tool`, `fn`, `run_sig`), unit state and sample.
