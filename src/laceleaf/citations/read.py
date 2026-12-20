@@ -591,15 +591,17 @@ def _build_registered_citation(
     desc, unit_rec, parsed_page = found
     is_files = desc.policy == "files"
     kind = str(rec_dict["kind"])
+    stored_version = int(rec_dict.get("version") or 1)
+    stored_location_json = str(rec_dict["location_json"] or "{}")
     loc, status = plugins.deserialize_location(
         kind,
-        int(rec_dict.get("version") or 1),
-        str(rec_dict["location_json"] or "{}"),
+        stored_version,
+        stored_location_json,
         unit=unit_rec,
         is_files=is_files,
     )
+    spec = plugins.location_spec_for_kind(kind)
     if loc is None:
-        spec = plugins.location_spec_for_kind(kind)
         if spec is not None and not spec.builtin:
             if status == "bounds_failed":
                 raise LaceleafError(
@@ -611,6 +613,11 @@ def _build_registered_citation(
                 f"{ref_str!r} location payload is invalid for plugin {kind!r}",
             )
         raise LaceleafError("gone", f"{ref_str!r} location is no longer valid")
+    stored_location = (
+        (kind, stored_version, plugins.canonical_json(json.loads(stored_location_json), f"{kind} location"))
+        if status == "registered" and spec is not None and not spec.builtin and stored_version != spec.version
+        else None
+    )
     blob_path = str(core.root / "blobs" / str(unit_rec["blob"])) if is_files and unit_rec.get("blob") else None
     text_val: str | Callable[[], str] | None = None
     if isinstance(loc, TextSpan):
@@ -646,6 +653,7 @@ def _build_registered_citation(
         parent=parent,
         label=rec_dict.get("label"), meta=meta_obj,
         _bucket=bucket_ref, _page=own_page, _file=source if is_files else None,
+        _stored_location=stored_location,
     ), parent_verified
 
 

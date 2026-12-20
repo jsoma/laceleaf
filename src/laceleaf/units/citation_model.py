@@ -120,6 +120,44 @@ def _location_json(location: Any) -> tuple[str, Any]:
     return spec.kind, _json_copy(spec.to_record(location), f"{spec.kind} location")
 
 
+def _validate_stored_location(
+    location: Any,
+    stored: tuple[str, int, str],
+) -> tuple[str, int, str]:
+    """Validate preserved `(kind, version, canonical_json)` against `location` and its registered plugin."""
+    if not (isinstance(stored, tuple) and len(stored) == 3):
+        raise LaceleafError("citation_mismatch", "invalid stored location metadata")
+    s_kind, s_ver, s_json = stored
+    if not isinstance(s_kind, str) or type(s_ver) is not int or s_ver < 1 or not isinstance(s_json, str):
+        raise LaceleafError("citation_mismatch", "invalid stored location metadata")
+    spec = plugins.location_spec_for_instance(location)
+    if spec is None or spec.builtin or spec.kind != s_kind or s_ver not in spec.supported_versions:
+        raise LaceleafError("citation_mismatch", f"stored location does not match {type(location).__name__}")
+    try:
+        data = json.loads(s_json)
+    except (TypeError, ValueError):
+        raise LaceleafError("citation_mismatch", "stored location payload is not valid JSON") from None
+    if not isinstance(data, dict):
+        raise LaceleafError("citation_mismatch", "stored location payload must be a JSON object")
+    canon = plugins.canonical_json(data, f"{s_kind} location")
+    if canon != s_json:
+        raise LaceleafError("citation_mismatch", "stored location payload is not canonical JSON")
+    try:
+        decoded = spec.from_record(data, s_ver)
+    except Exception:
+        raise LaceleafError("citation_mismatch", "stored location payload cannot be decoded") from None
+    if not isinstance(decoded, spec.cls):
+        raise LaceleafError("citation_mismatch", "stored location payload does not match citation location")
+    if decoded != location:
+        if type(location).__eq__ is not object.__eq__:
+            raise LaceleafError("citation_mismatch", "stored location payload does not match citation location")
+        if plugins.canonical_json(spec.to_record(decoded), f"{s_kind} location") != plugins.canonical_json(
+            spec.to_record(location), f"{s_kind} location"
+        ):
+            raise LaceleafError("citation_mismatch", "stored location payload does not match citation location")
+    return s_kind, s_ver, canon
+
+
 _DICT_METHOD_HINTS: frozenset[str] = frozenset({"get", "keys", "items", "values", "setdefault", "pop"})
 
 
@@ -149,6 +187,8 @@ class Citation:
     _page: int | None = field(default=None, repr=False, compare=False, hash=False)
     # the logical file name its chain lands on, found when it was read, so it still answers once the bucket is closed
     _file: str | None = field(default=None, repr=False, compare=False, hash=False)
+    # original `(kind, version, canonical_location_json)` preserved when decoded from a different plugin version
+    _stored_location: tuple[str, int, str] | None = field(default=None, repr=False, compare=False, hash=False)
     # cached (bucket_token, parent_citations) for chain(), excluded from init so dataclasses.replace resets it
     _chain_cache: tuple[_ChainToken, tuple[Citation, ...]] | None = field(
         default=None, init=False, repr=False, compare=False, hash=False
@@ -453,9 +493,22 @@ class Citation:
             out["chain"] = [p.to_dict(highlights=highlights) for p in self.chain()[1:]]
         return out
 
+    def _serialized_location(self) -> tuple[str, int, str]:
+        if self._stored_location is not None:
+            return _validate_stored_location(self.location, self._stored_location)
+        return plugins.serialize_location(self.location)
+
+    def _expected_ref(self) -> str:
+        if self._stored_location is not None:
+            kind, version, loc_json = self._serialized_location()
+            return _location_ref_from_parts(
+                self.unit_ref, kind, version, loc_json, quote=self.quote, label=self.label, meta=self.meta
+            )
+        return citation_ref(self.unit_ref, self.location, quote=self.quote, label=self.label, meta=self.meta)
+
     def record(self) -> tuple[Any, ...]:
         """Serialize into a 9-column row for the CITATIONS Parquet table."""
-        kind, version, location_json = plugins.serialize_location(self.location)
+        kind, version, location_json = self._serialized_location()
         meta_json = plugins.canonical_json(self.meta, "meta") if self.meta is not None else None
         return (
             self.ref,
@@ -655,14 +708,26 @@ def _extra_ref_tag(label: str | None, meta: Mapping[str, Any] | None) -> str:
     return f"~{digest(label, meta_json, size=4)}"
 
 
-def _location_ref(
-    unit_ref: str, location: Any, quote: str | None = None, label: str | None = None, meta: Mapping[str, Any] | None = None,
+def _location_ref_from_parts(
+    unit_ref: str,
+    kind: str,
+    version: int,
+    loc_json: str,
+    quote: str | None = None,
+    label: str | None = None,
+    meta: Mapping[str, Any] | None = None,
 ) -> str:
     frozen = _freeze_meta(meta)
     meta_json = plugins.canonical_json(frozen, "meta") if frozen is not None else None
-    kind, version, loc_json = plugins.serialize_location(location)
     tag = digest(unit_ref, kind, version, loc_json, quote, label, meta_json, size=6)
     return f"{unit_ref}#k:{kind}:{tag}"
+
+
+def _location_ref(
+    unit_ref: str, location: Any, quote: str | None = None, label: str | None = None, meta: Mapping[str, Any] | None = None,
+) -> str:
+    kind, version, loc_json = plugins.serialize_location(location)
+    return _location_ref_from_parts(unit_ref, kind, version, loc_json, quote, label, meta)
 
 
 def citation_ref(

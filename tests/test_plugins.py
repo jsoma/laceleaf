@@ -1,4 +1,5 @@
 """Tests for extensible location & unit plugin protocols, OpaqueLocation fallback, and Citation label/meta."""
+import dataclasses
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -379,10 +380,92 @@ def test_plugin_location_version_downgrade_opaque_and_multiversion_upgrade(tmp_p
 
             # 3. Register v2 plugin declaring versions=(1, 2) -> decodes BOTH v1 and v2 cleanly
             laceleaf.register_location(RasterRegionV2)
-            assert b.read(c_v1.ref).location == RasterRegionV2(10, 20, band="legacy")
+            decoded_v1 = b.read(c_v1.ref)
+            assert decoded_v1.location == RasterRegionV2(10, 20, band="legacy")
             assert b.read(c_v2.ref).location == RasterRegionV2(30, 40, band="nir")
+
+            # 4. Saving the v2-decoded v1 Citation into another table preserves the original v1 ref & payload
+            assert decoded_v1.record()[3:6] == ("raster_region", 1, '{"x":10,"y":20}')
+            b.add_table("copy_v1", [{"id": 1, "cite": decoded_v1}], key="id", types={"cite": laceleaf.Citation})
+            copied_ref = b.sql("SELECT cite FROM copy_v1").fetchone()[0]
+            assert copied_ref == c_v1.ref
+
+            # Drop original carrier and switch back to v1-only -> copy_v1 still decodes cleanly as v1
+            b.drop("cites_v1")
+            laceleaf.unregister_location("raster_region")
+            laceleaf.register_location(RasterRegionV1)
+            assert b.read(copied_ref).location == RasterRegionV1(10, 20)
     finally:
         laceleaf.unregister_location("raster_region")
+
+
+def test_multiversion_plugin_rejects_tampered_and_bounds_failed_citations(b) -> None:
+    """Tampered location/ref/label or failing `readable_against` on a decoded v1 citation still fails with citation_mismatch."""
+
+    @dataclass(frozen=True, slots=True)
+    class PatchV1:
+        slot: int
+        kind = "patch_ver_loc"
+        version = 1
+
+        def to_record(self) -> dict[str, Any]:
+            return {"slot": self.slot}
+
+        @classmethod
+        def from_record(cls, data: dict[str, Any], version: int = 1) -> "PatchV1":
+            return cls(int(data["slot"]))
+
+    @dataclass(frozen=True, slots=True)
+    class PatchV2:
+        slot: int
+        mode: str = "v2"
+        kind = "patch_ver_loc"
+        version = 2
+        versions = (1, 2)
+
+        def to_record(self) -> dict[str, Any]:
+            return {"slot": self.slot, "mode": self.mode}
+
+        @classmethod
+        def from_record(cls, data: dict[str, Any], version: int = 2) -> "PatchV2":
+            if version == 1:
+                return cls(int(data["slot"]), mode="legacy")
+            return cls(int(data["slot"]), mode=str(data["mode"]))
+
+    allow_bounds = True
+    try:
+        b.add_table("rows", [{"id": "r1", "max_slot": 10}], key="id")
+        uref = b.sql("SELECT unit_ref FROM rows").fetchone()[0]
+
+        laceleaf.register_location(PatchV1)
+        c_v1 = b.cite(uref, quote="slot 3", location=PatchV1(3), label="orig")
+        b.add_table("src_cites", [{"id": 1, "cite": c_v1}], key="id", types={"cite": laceleaf.Citation})
+
+        laceleaf.register_location(
+            PatchV2,
+            readable_against=lambda loc, unit, is_files: allow_bounds and (not is_files) and loc.slot < int(unit["max_slot"]),
+        )
+        decoded = b.read(c_v1.ref)
+        assert decoded.location == PatchV2(3, mode="legacy")
+
+        bad_ref = decoded.ref[:-1] + ("0" if decoded.ref[-1] != "0" else "1")
+        for idx, mutated in enumerate(
+            [
+                dataclasses.replace(decoded, location=PatchV2(99, mode="legacy")),
+                dataclasses.replace(decoded, ref=bad_ref),
+                dataclasses.replace(decoded, label="tampered"),
+            ]
+        ):
+            with pytest.raises(laceleaf.LaceleafError) as exc:
+                b.add_table(f"bad_{idx}", [{"id": 1, "cite": mutated}], key="id", types={"cite": laceleaf.Citation})
+            assert exc.value.code == "citation_mismatch"
+
+        allow_bounds = False
+        with pytest.raises(laceleaf.LaceleafError) as exc_bounds:
+            b.add_table("bad_bounds", [{"id": 1, "cite": decoded}], key="id", types={"cite": laceleaf.Citation})
+        assert exc_bounds.value.code == "citation_mismatch"
+    finally:
+        laceleaf.unregister_location("patch_ver_loc")
 
 
 def test_plugin_bounds_check_failure_raises_citation_mismatch_not_gone(b) -> None:

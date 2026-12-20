@@ -67,7 +67,7 @@ if TYPE_CHECKING:
 
 
 def _citation_to_record(cite: Citation) -> dict[str, Any]:
-    kind, version, loc_json = plugins.serialize_location(cite.location)
+    kind, version, loc_json = cite._serialized_location()
     meta_json = plugins.canonical_json(cite.meta, "meta") if cite.meta is not None else None
     return {
         "cite": cite.ref, "target_unit_ref": cite.unit_ref, "source": cite.found_in,
@@ -862,7 +862,7 @@ def _validate_citation_obj(
         raise LaceleafError("citation_mismatch", f"citation {item.ref!r} does not belong to unit {src_uref!r} or its inputs")
     if not plugins.is_valid_location(item.location):
         raise LaceleafError("citation_mismatch", f"unsupported citation location {type(item.location).__name__}")
-    if item.ref != citation_ref(item.unit_ref, item.location, quote=item.quote, label=item.label, meta=item.meta):
+    if item.ref != item._expected_ref():
         raise LaceleafError("citation_mismatch", f"citation ref {item.ref!r} does not match its location/metadata")
     found = _resolve_unit_for_validation(ctx.con, ctx.tx, item.unit_ref, ctx.lookups.units_by_ref, loc=item.location)
     if found is None:
