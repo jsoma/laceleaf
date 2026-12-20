@@ -242,7 +242,7 @@ def attach(bucket: Bucket, alias: object, url: object, endpoint_url: str | None 
     if not isinstance(alias, str) or not _ALIAS.fullmatch(alias) or alias.lower() in _RESERVED:
         raise LaceleafError("invalid_argument", f"an alias is a plain SQL name such as 'docs', not {alias!r}")
     if not remote.is_url(url):
-        raise LaceleafError("invalid_argument", f"attach() takes a published bucket's s3:// or file:// URL, not {url!r}")
+        raise LaceleafError("invalid_argument", f"attach() takes a published bucket's s3://, https:// or file:// URL, not {url!r}")
     assert isinstance(url, str)
     core, was = bucket.core, attachments(bucket.core).get(alias)
     try:

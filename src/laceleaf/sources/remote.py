@@ -19,7 +19,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, cast
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import duckdb
 import filelock
@@ -197,7 +197,41 @@ class S3Remote:
             return None
 
 
-def is_url(path: object) -> bool: return isinstance(path, str) and path.startswith(("file://", "s3://"))
+class HttpRemote:
+    """A published edition served over plain HTTP(S), such as GitHub Pages. Read-only: there is no listing or upload."""
+
+    def __init__(self, base: str) -> None: self.base = base.rstrip("/") + "/"
+
+    def _open(self, key: str) -> Any:
+        import urllib.error
+        import urllib.request
+
+        try:
+            return urllib.request.urlopen(urllib.request.Request(self.base + quote(key)), timeout=60)
+        except urllib.error.HTTPError as e:
+            if e.code in (403, 404):
+                return None
+            raise
+
+    def keys(self) -> set[str]: raise LaceleafError("read_only", f"{self.base} is served over HTTP and cannot be published to")
+    def put(self, key: str, data: Path | bytes) -> None: self.keys()
+
+    def get(self, key: str, dest: Path) -> None:
+        resp = self._open(key)
+        if resp is None:
+            raise FileNotFoundError(self.base + key)
+        with resp, open(dest, "wb") as out:
+            shutil.copyfileobj(resp, out)
+
+    def read(self, key: str) -> bytes | None:
+        resp = self._open(key)
+        if resp is None:
+            return None
+        with resp:
+            return cast(bytes, resp.read())
+
+
+def is_url(path: object) -> bool: return isinstance(path, str) and path.startswith(("file://", "s3://", "https://", "http://"))
 
 
 def _is_local_attachment_url(url: Any) -> bool:
@@ -244,7 +278,9 @@ def connect(url: str, endpoint_url: str | None = None) -> Remote:
         return FileRemote(Path(unquote(parts.path)))
     if parts.scheme == "s3" and parts.netloc:
         return S3Remote(parts.netloc, parts.path.strip("/"), _endpoint(url, endpoint_url))
-    raise LaceleafError("invalid_argument", f"a remote is s3://bucket/prefix or file:///path, not {url!r}")
+    if parts.scheme in ("https", "http") and parts.netloc:
+        return HttpRemote(url)
+    raise LaceleafError("invalid_argument", f"a remote is s3://bucket/prefix, https://host/path or file:///path, not {url!r}")
 
 
 def _validate_manifest(m: Any) -> bool:
