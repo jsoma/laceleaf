@@ -370,11 +370,31 @@ def _dbscan_exact(x: _Array, eps: float, min_samples: int) -> _Array:
     return _filter_min_size(labels, min_samples)
 
 
-def _ann_neighbor_graph(x: _Array, eps: float, min_samples: int, index_cls: Any) -> list[dict[int, float]]:
-    """Build a symmetrized `<= eps` cosine neighbor map using an in-memory USearch HNSW index."""
+def _wire_zero_rows(adj: list[dict[int, float]], zero_idx: _Array, min_samples: int) -> None:
+    """Connect zero-norm rows directly in `adj` (distance 0.0 among themselves; called when `eps < 1.0`)."""
+    if len(zero_idx) < min_samples:
+        return
+    seeds = zero_idx[:min_samples].tolist()
+    zeros = zero_idx.tolist()
+    for pos, z in enumerate(zeros):
+        for s in seeds:
+            if s != z:
+                adj[z].setdefault(s, 0.0)
+                adj[s].setdefault(z, 0.0)
+        if pos > 0:
+            prev = zeros[pos - 1]
+            adj[z].setdefault(prev, 0.0)
+            adj[prev].setdefault(z, 0.0)
+
+
+def _ann_neighbor_graph(
+    x: _Array, nonzero_idx: _Array, eps: float, min_samples: int, index_cls: Any
+) -> list[dict[int, float]]:
+    """Build a symmetrized `<= eps` cosine neighbor map using an in-memory USearch HNSW index over non-zero rows."""
     n, dim = x.shape
-    k_search = min(n, max(64, min_samples * 8))
-    xf = np.ascontiguousarray(x, dtype=np.float32)
+    m = len(nonzero_idx)
+    k_search = min(m, max(64, min_samples * 8))
+    xf = np.ascontiguousarray(x[nonzero_idx], dtype=np.float32)
     index = index_cls(
         ndim=dim,
         metric="cos",
@@ -383,12 +403,13 @@ def _ann_neighbor_graph(x: _Array, eps: float, min_samples: int, index_cls: Any)
         expansion_add=128,
         expansion_search=max(64, k_search),
     )
-    index.add(np.arange(n, dtype=np.uint64), xf)
+    index.add(nonzero_idx.astype(np.uint64), xf)
 
     adj: list[dict[int, float]] = [{i: 0.0} for i in range(n)]
     eps_prefilter = eps + 1e-4
-    for lo in range(0, n, _CHUNK):
-        hi = min(lo + _CHUNK, n)
+    for lo in range(0, m, _CHUNK):
+        hi = min(lo + _CHUNK, m)
+        batch_idx = nonzero_idx[lo:hi]
         raw = index.search(xf[lo:hi], k_search)
         raw_keys = np.asarray(raw.keys)
         raw_dists = np.asarray(raw.distances)
@@ -407,7 +428,7 @@ def _ann_neighbor_graph(x: _Array, eps: float, min_samples: int, index_cls: Any)
             cands = rk[(rk < n) & (rd <= eps_prefilter)].astype(np.int64)
             if not len(cands):
                 continue
-            i = lo + r
+            i = int(batch_idx[r])
             exact = _cosine_distances(x[i:i + 1], x[cands])[0]
             for j, dij in zip(cands.tolist(), exact.tolist(), strict=True):
                 if j != i and dij <= eps:
@@ -452,7 +473,18 @@ def _dbscan_from_graph(adj: list[dict[int, float]], min_samples: int) -> _Array:
 
 def _dbscan_ann(x: _Array, eps: float, min_samples: int, index_cls: Any) -> _Array:
     """Cosine DBSCAN using an in-memory USearch HNSW index for batched neighbor lookup."""
-    return _dbscan_from_graph(_ann_neighbor_graph(x, eps, min_samples, index_cls), min_samples)
+    n = len(x)
+    nonzero_mask = x.any(axis=1)
+    zero_idx = np.flatnonzero(~nonzero_mask)
+    if len(zero_idx) and eps >= 1.0:
+        return np.zeros(n, dtype=int) if n >= min_samples else np.full(n, -1, dtype=int)
+    nonzero_idx = np.flatnonzero(nonzero_mask)
+    if not len(nonzero_idx):
+        return np.zeros(n, dtype=int) if n >= min_samples else np.full(n, -1, dtype=int)
+    adj = _ann_neighbor_graph(x, nonzero_idx, eps, min_samples, index_cls)
+    if len(zero_idx):
+        _wire_zero_rows(adj, zero_idx, min_samples)
+    return _dbscan_from_graph(adj, min_samples)
 
 
 def _dbscan(x: _Array, eps: float, min_samples: int, *, use_ann: bool = False) -> _Array:
@@ -467,6 +499,8 @@ def _dbscan(x: _Array, eps: float, min_samples: int, *, use_ann: bool = False) -
     n = len(x)
     if n == 0:
         return np.empty(0, dtype=int)
+    if eps >= 2.0:
+        return np.zeros(n, dtype=int) if n >= min_samples else np.full(n, -1, dtype=int)
     if eps == 0.0:
         _sums, _size, _first, parent = _identical_groups(x)
         _, group, counts = np.unique(parent, return_inverse=True, return_counts=True)
@@ -494,6 +528,19 @@ def _page_ref(row: Any) -> str | None:
         parsed = parse_file_unit(ref.partition(":")[0], ref)
         if parsed is not None and parsed.page is not None:
             return ref
+    return None
+
+
+def _file_ref(row: Any, parsed_page: Any) -> str | None:
+    """The owning file's `unit_ref` when a row came from a PDF page or a file-backed unit."""
+    if parsed_page is not None:
+        return str(parsed_page.file_ref)
+    raw = row.get("input_unit_ref")
+    if isinstance(raw, str):
+        ref = raw.partition("#")[0]
+        parsed = parse_file_unit(ref.partition(":")[0], ref)
+        if parsed is not None:
+            return str(parsed.file_ref)
     return None
 
 
@@ -659,7 +706,7 @@ def _collect(sel: laceleaf.Selection, column: str | None) -> list[_Item]:
             _Item(
                 source_ref=str(row.ref),
                 file=file,
-                file_ref=parsed.file_ref if parsed is not None else None,
+                file_ref=_file_ref(row, parsed),
                 page=page,
                 page_ref=page_ref,
                 text=text if isinstance(text, str) else None,

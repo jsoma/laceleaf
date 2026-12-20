@@ -1139,6 +1139,11 @@ def test_cluster_generic_non_pdf_audio_turns_and_source_ref_join(b: laceleaf.Buc
         cited = b.read(row[8][0])
         assert cited.file == "hearing.wav"
 
+    # pages="mean" on file-backed audio turns also sets source_ref to the audio file's unit_ref
+    audio_file_ref = b.sql("SELECT unit_ref FROM files WHERE file = 'hearing.wav'").fetchone()[0]
+    b["audio_turns"].run(tt.cluster(pages="mean", threshold=0.3, min_size=1), into="audio_mean", strict=True)
+    assert b.sql("SELECT source_ref, file FROM audio_mean").fetchall() == [(audio_file_ref, "hearing.wav")]
+
     # Also verify a generic non-PDF table with no file column (e.g. face crops) leaves file/page/page_ref NULL
     b.add_table(
         "face_crops",
@@ -1251,6 +1256,36 @@ def test_dbscan_matches_brute_force_oracle() -> None:
     # Edge cases: min_samples=1 and all-noise
     assert_parity(x_border, eps=0.35, min_samples=1, check_ann=True)
     assert_parity(x_border, eps=0.1, min_samples=20, check_ann=True)
+
+
+def test_dbscan_ann_handles_scattered_zeros_and_antipodal_eps_two() -> None:
+    from laceleaf_tools.vectors.similarity import _dbscan
+
+    # Regression: n > k_search with scattered zero rows in usearch ANN mode (eps=0.3 and eps=1.0)
+    x_big = _blobs(256, 13, dim=8, groups=6, noise=0.25)
+    zero_pos = np.array([3, 47, 99, 151, 203, 250])
+    x_big[zero_pos] = 0.0
+    got_ann_03 = _dbscan(x_big, eps=0.3, min_samples=3, use_ann=True)
+    got_exact_03 = _dbscan(x_big, eps=0.3, min_samples=3, use_ann=False)
+    # All 6 zero rows form one cluster (not dropped to -1) and match exact DBSCAN
+    assert len(set(got_ann_03[zero_pos].tolist())) == 1 and got_ann_03[zero_pos[0]] >= 0
+    np.testing.assert_array_equal(got_ann_03, got_exact_03)
+    # At eps=1.0, zero rows are distance 1.0 from every unit row so all n rows collapse to cluster 0
+    got_ann_10 = _dbscan(x_big, eps=1.0, min_samples=3, use_ann=True)
+    np.testing.assert_array_equal(got_ann_10, np.zeros(len(x_big), dtype=int))
+    np.testing.assert_array_equal(got_ann_10, _dbscan(x_big, eps=1.0, min_samples=3, use_ann=False))
+    # Zero rows below min_samples at eps=0.3 stay -1 without corrupting non-zero clusters
+    x_few_zero = _blobs(250, 14, dim=8, groups=5, noise=0.25)
+    x_few_zero[[10, 180]] = 0.0
+    assert _dbscan(x_few_zero, eps=0.3, min_samples=3, use_ann=True)[[10, 180]].tolist() == [-1, -1]
+
+    # Regression: two antipodal clusters of 100 identical rows each (> k_search=64) collapse to one cluster at eps=2.0
+    x_anti = np.vstack([np.tile([1.0, 0.0, 0.0, 0.0], (100, 1)), np.tile([-1.0, 0.0, 0.0, 0.0], (100, 1))])
+    got_anti_ann = _dbscan(x_anti, eps=2.0, min_samples=3, use_ann=True)
+    got_anti_exact = _dbscan(x_anti, eps=2.0, min_samples=3, use_ann=False)
+    np.testing.assert_array_equal(got_anti_ann, np.zeros(200, dtype=int))
+    np.testing.assert_array_equal(got_anti_ann, got_anti_exact)
+    np.testing.assert_array_equal(_dbscan(x_anti, eps=2.0, min_samples=201, use_ann=True), np.full(200, -1, dtype=int))
 
 
 def test_cluster_auto_switches_to_dbscan_above_threshold(b: laceleaf.Bucket, monkeypatch: pytest.MonkeyPatch) -> None:
