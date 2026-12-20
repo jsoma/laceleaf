@@ -35,7 +35,7 @@ if TYPE_CHECKING:
 
 REVIEWS = "reviews"
 SAMPLES = "review_samples"
-VERDICTS = ("ok", "wrong", "unsure", "retracted")
+VERDICTS = ("correct", "incorrect", "uncertain", "cleared")
 _REVIEW_TYPES: dict[str, Any] = {
     "review_id": int, "layer": str, "unit": str, "item": str, "item_group": str, "aspect": str, "verdict": str, "note": str,
     "reviewer": str, "seen": str, "seen_row": str, "seen_key": str, "unit_rows": int, "row_copies": int, "results_sig": str, "state": str, "made_by": str, "fn": str, "run_sig": str, "sample": str,
@@ -259,7 +259,7 @@ judged AS (
             FROM {lay} l WHERE l.unit_ref = r.current_item) AS same_value
     FROM latest r
     LEFT JOIN (SELECT * FROM {st} WHERE state IN {_RESULT_STATES}) s ON s.unit_ref = r.unit
-    WHERE r.verdict <> 'retracted'
+    WHERE r.verdict <> 'cleared'
 ),
 matched AS (
     SELECT *,
@@ -274,8 +274,8 @@ SELECT review_id, unit, item, current_item, aspect, reviewer, verdict, note, rev
        now_state AS state, state AS reviewed_state, made_by AS reviewed_made_by, fn AS reviewed_fn,
        run_sig AS reviewed_run_sig,
        CASE WHEN NOT ({live}) THEN NULL
-            WHEN bool_or(verdict = 'ok') FILTER (WHERE {live}) OVER ({target})
-                 AND bool_or(verdict = 'wrong') FILTER (WHERE {live}) OVER ({target})
+            WHEN bool_or(verdict = 'correct') FILTER (WHERE {live}) OVER ({target})
+                 AND bool_or(verdict = 'incorrect') FILTER (WHERE {live}) OVER ({target})
             THEN 'disputed' ELSE verdict END AS outcome
 FROM matched
 """
@@ -313,8 +313,8 @@ _NO_REVIEWS = (
 )
 _EMPTY_SCORECARD = (
     "SELECT NULL::VARCHAR AS tool, NULL::VARCHAR AS fn, NULL::VARCHAR AS run_sig, NULL::VARCHAR AS state, NULL::VARCHAR AS sample, "
-    "0::BIGINT AS drawn, 0::BIGINT AS population, 0::BIGINT AS reviewed, 0::BIGINT AS ok, 0::BIGINT AS wrong, "
-    "0::BIGINT AS unsure, 0::BIGINT AS disputed, 0::BIGINT AS needs_recheck WHERE false"
+    "0::BIGINT AS drawn, 0::BIGINT AS population, 0::BIGINT AS reviewed, 0::BIGINT AS correct, 0::BIGINT AS incorrect, "
+    "0::BIGINT AS uncertain, 0::BIGINT AS disputed, 0::BIGINT AS needs_recheck WHERE false"
 )
 
 
@@ -343,18 +343,18 @@ per_unit AS (
     SELECT unit, sample, live, made_by, fn, run_sig, state,
            CASE WHEN NOT live THEN 'needs_recheck'
                 WHEN bool_or(outcome = 'disputed') THEN 'disputed'
-                WHEN bool_or(outcome = 'wrong') THEN 'wrong'
-                WHEN bool_and(outcome = 'ok') THEN 'ok'
-                ELSE 'unsure' END AS verdict
+                WHEN bool_or(outcome = 'incorrect') THEN 'incorrect'
+                WHEN bool_and(outcome = 'correct') THEN 'correct'
+                ELSE 'uncertain' END AS verdict
     FROM rows GROUP BY unit, sample, live, made_by, fn, run_sig, state
 ),
 drawn AS ({drawn})
 SELECT p.made_by AS tool, p.fn, p.run_sig, coalesce(p.state, d.state) AS state, coalesce(p.sample, d.sample) AS sample,
        coalesce(any_value(d.drawn), 0) AS drawn, coalesce(any_value(d.population), 0) AS population,
        count(DISTINCT p.unit) FILTER (WHERE p.live) AS reviewed,
-       count(DISTINCT p.unit) FILTER (WHERE p.verdict = 'ok') AS ok,
-       count(DISTINCT p.unit) FILTER (WHERE p.verdict = 'wrong') AS wrong,
-       count(DISTINCT p.unit) FILTER (WHERE p.verdict = 'unsure') AS unsure,
+       count(DISTINCT p.unit) FILTER (WHERE p.verdict = 'correct') AS correct,
+       count(DISTINCT p.unit) FILTER (WHERE p.verdict = 'incorrect') AS incorrect,
+       count(DISTINCT p.unit) FILTER (WHERE p.verdict = 'uncertain') AS uncertain,
        count(DISTINCT p.unit) FILTER (WHERE p.verdict = 'disputed') AS disputed,
        count(DISTINCT p.unit) FILTER (WHERE p.verdict = 'needs_recheck') AS needs_recheck
 FROM per_unit p FULL OUTER JOIN drawn d ON d.sample = p.sample AND d.state = p.state
@@ -488,15 +488,15 @@ def _entry(raw: object, default: str) -> dict[str, Any]:
 
 
 def _already(b: Bucket, e: Mapping[str, Any]) -> bool:
-    """True when `<layer>_reviews` already shows this verdict as current, or a retraction has nothing left to withdraw."""
+    """True when `<layer>_reviews` already shows this verdict as current, or clearing has nothing left to withdraw."""
     if view_name(e["layer"]) not in b.names():
-        return bool(e["verdict"] == "retracted")
+        return bool(e["verdict"] == "cleared")
     live = b.sql(
         f"SELECT verdict, note, match FROM {q(view_name(e['layer']))} WHERE reviewer = ? AND aspect = ? "
         "AND ((item <> '' AND ? IN (item, current_item)) OR (item = '' AND unit = ?))",
         params=[e["reviewer"], e["aspect"], e["target"], e["target"]],
     ).fetchall()
-    if e["verdict"] == "retracted":
+    if e["verdict"] == "cleared":
         return not live
     return any((v, n, m) == (e["verdict"], e["note"], "current") for v, n, m in live)
 

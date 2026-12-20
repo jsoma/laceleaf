@@ -6,7 +6,7 @@
  */
 
 export const PATCH_FORMAT = "laceleaf-patch@1";
-export const REVIEW_VERDICTS = Object.freeze(["ok", "wrong", "unsure", "retracted"]);
+export const REVIEW_VERDICTS = Object.freeze(["correct", "incorrect", "uncertain", "cleared"]);
 
 const VERDICT_SET = new Set(REVIEW_VERDICTS);
 const KNOWN_TOP_KEYS = new Set(["format", "base_edition", "reviewer", "created_at", "reviews"]);
@@ -245,7 +245,7 @@ export async function decodePatchUrl(hashOrUrl) {
 
 /**
  * Collapse review entries to the latest entry per `(layer, target, aspect, reviewer)`,
- * preserving `"retracted"` entries so retractions propagate cleanly on export/apply.
+ * preserving `"cleared"` entries so cleared verdicts propagate cleanly on export/apply.
  */
 export function collapseLatestReviews(entries) {
   if (!Array.isArray(entries)) {
@@ -267,7 +267,7 @@ function collapseActiveByTarget(patch) {
     map.set(key, entry);
   }
   for (const [key, entry] of map.entries()) {
-    if (entry.verdict === "retracted") {
+    if (entry.verdict === "cleared") {
       map.delete(key);
     }
   }

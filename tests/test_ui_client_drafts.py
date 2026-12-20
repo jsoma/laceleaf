@@ -109,11 +109,11 @@ def test_normalize_patch_validation() -> None:
       created_at: "2026-05-01T12:00:00.000Z",
       edits: [{ table: "items", key: 1, patch: { name: "fixed" } }],
       reviews: [
-        { layer: "extracted", target: "extracted:1.0", verdict: "ok" },
+        { layer: "extracted", target: "extracted:1.0", verdict: "correct" },
         {
           layer: "extracted",
           target: "extracted:2.0",
-          verdict: "wrong",
+          verdict: "incorrect",
           aspect: "vendor",
           note: "OCR typo",
           reviewer: "bob",
@@ -136,13 +136,29 @@ def test_normalize_patch_validation() -> None:
         format: PATCH_FORMAT,
         reviews: [{ layer: "found", target: "found:1.0", verdict: "maybe" }],
       })),
+      oldVerdictOk: captureErr(() => normalizePatch({
+        format: PATCH_FORMAT,
+        reviews: [{ layer: "found", target: "found:1.0", verdict: "ok" }],
+      })),
+      oldVerdictWrong: captureErr(() => normalizePatch({
+        format: PATCH_FORMAT,
+        reviews: [{ layer: "found", target: "found:1.0", verdict: "wrong" }],
+      })),
+      oldVerdictUnsure: captureErr(() => normalizePatch({
+        format: PATCH_FORMAT,
+        reviews: [{ layer: "found", target: "found:1.0", verdict: "unsure" }],
+      })),
+      oldVerdictRetracted: captureErr(() => normalizePatch({
+        format: PATCH_FORMAT,
+        reviews: [{ layer: "found", target: "found:1.0", verdict: "retracted" }],
+      })),
       missingLayer: captureErr(() => normalizePatch({
         format: PATCH_FORMAT,
-        reviews: [{ layer: "  ", target: "found:1.0", verdict: "ok" }],
+        reviews: [{ layer: "  ", target: "found:1.0", verdict: "correct" }],
       })),
       missingTarget: captureErr(() => normalizePatch({
         format: PATCH_FORMAT,
-        reviews: [{ layer: "found", target: "", verdict: "ok" }],
+        reviews: [{ layer: "found", target: "", verdict: "correct" }],
       })),
       badReviewsType: captureErr(() => normalizePatch({ format: PATCH_FORMAT, reviews: {} })),
     };
@@ -158,7 +174,7 @@ def test_normalize_patch_validation() -> None:
     """
     res = _run_node(script)
     assert res["format"] == "laceleaf-patch@1"
-    assert res["verdicts"] == ["ok", "wrong", "unsure", "retracted"]
+    assert res["verdicts"] == ["correct", "incorrect", "uncertain", "cleared"]
     assert res["reexported"] is True
 
     norm = res["normalized"]
@@ -168,7 +184,7 @@ def test_normalize_patch_validation() -> None:
     assert norm["reviews"][0] == {
         "layer": "extracted",
         "target": "extracted:1.0",
-        "verdict": "ok",
+        "verdict": "correct",
         "aspect": "",
         "note": "",
         "reviewer": "alice",
@@ -178,7 +194,7 @@ def test_normalize_patch_validation() -> None:
     assert norm["reviews"][1] == {
         "layer": "extracted",
         "target": "extracted:2.0",
-        "verdict": "wrong",
+        "verdict": "incorrect",
         "aspect": "vendor",
         "note": "OCR typo",
         "reviewer": "bob",
@@ -192,7 +208,8 @@ def test_normalize_patch_validation() -> None:
 
     for key, msg in res["errors"].items():
         assert msg is not None and len(msg) > 0, f"expected error for {key}"
-    assert "verdict" in res["errors"]["badVerdict"].lower()
+    for key in ("badVerdict", "oldVerdictOk", "oldVerdictWrong", "oldVerdictUnsure", "oldVerdictRetracted"):
+        assert "verdict" in res["errors"][key].lower()
     assert "format" in res["errors"]["badFormat"].lower()
     assert "target" in res["errors"]["missingTarget"].lower()
 
@@ -211,7 +228,7 @@ def test_encode_decode_patch_url_and_payload_size() -> None:
         {
           layer: "found",
           target: "found:1.0",
-          verdict: "ok",
+          verdict: "correct",
           aspect: "vendor",
           note: "Verified café résumé — 日本語 ✅ 'quotes'",
           reviewer: "alice",
@@ -242,7 +259,7 @@ def test_encode_decode_patch_url_and_payload_size() -> None:
       reviews: Array.from({ length: 50 }, (_, i) => ({
         layer: "extracted",
         target: `extracted:${i + 1}.0`,
-        verdict: i % 5 === 0 ? "wrong" : "ok",
+        verdict: i % 5 === 0 ? "incorrect" : "correct",
         aspect: i % 2 === 0 ? "vendor" : "",
         note: i % 5 === 0 ? `Mismatch on page ${i + 1}` : "",
         reviewer: "alice",
@@ -327,16 +344,16 @@ def test_compare_patches_semantics() -> None:
       reviewer: "alice",
       created_at: "2026-05-01T12:00:00.000Z",
       reviews: [
-        // Initially wrong, then updated to ok -> latest verdict wins ("ok")
-        { layer: "found", target: "found:1.0", verdict: "wrong", aspect: "vendor", note: "first look" },
-        { layer: "found", target: "found:1.0", verdict: "ok", aspect: "vendor", note: "double checked" },
+        // Initially incorrect, then updated to correct -> latest verdict wins ("correct")
+        { layer: "found", target: "found:1.0", verdict: "incorrect", aspect: "vendor", note: "first look" },
+        { layer: "found", target: "found:1.0", verdict: "correct", aspect: "vendor", note: "double checked" },
         // Disagreement with Bob
-        { layer: "found", target: "found:2.0", verdict: "wrong", aspect: "" },
+        { layer: "found", target: "found:2.0", verdict: "incorrect", aspect: "" },
         // Only Alice
-        { layer: "found", target: "found:3.0", verdict: "unsure", aspect: "amount" },
-        // Retracted by Alice (should disappear from active verdicts)
-        { layer: "found", target: "found:5.0", verdict: "ok", aspect: "" },
-        { layer: "found", target: "found:5.0", verdict: "retracted", aspect: "" },
+        { layer: "found", target: "found:3.0", verdict: "uncertain", aspect: "amount" },
+        // Cleared by Alice (should disappear from active verdicts)
+        { layer: "found", target: "found:5.0", verdict: "correct", aspect: "" },
+        { layer: "found", target: "found:5.0", verdict: "cleared", aspect: "" },
       ],
     };
 
@@ -346,10 +363,10 @@ def test_compare_patches_semantics() -> None:
       reviewer: "bob",
       created_at: "2026-05-01T12:10:00.000Z",
       reviews: [
-        { layer: "found", target: "found:1.0", verdict: "ok", aspect: "vendor" },
-        { layer: "found", target: "found:2.0", verdict: "ok", aspect: "" },
-        { layer: "found", target: "found:4.0", verdict: "wrong", aspect: "" },
-        { layer: "found", target: "found:5.0", verdict: "ok", aspect: "" },
+        { layer: "found", target: "found:1.0", verdict: "correct", aspect: "vendor" },
+        { layer: "found", target: "found:2.0", verdict: "correct", aspect: "" },
+        { layer: "found", target: "found:4.0", verdict: "incorrect", aspect: "" },
+        { layer: "found", target: "found:5.0", verdict: "correct", aspect: "" },
       ],
     };
 
@@ -358,12 +375,12 @@ def test_compare_patches_semantics() -> None:
     res = _run_node(script)
     assert res["summary"] == {"agree": 1, "disagree": 1, "only_mine": 1, "only_theirs": 2, "total": 5}
     assert res["agree"][0]["target"] == "found:1.0"
-    assert res["agree"][0]["mine"]["verdict"] == "ok"
+    assert res["agree"][0]["mine"]["verdict"] == "correct"
     assert res["agree"][0]["mine"]["note"] == "double checked"
-    assert res["agree"][0]["theirs"]["verdict"] == "ok"
+    assert res["agree"][0]["theirs"]["verdict"] == "correct"
     assert res["disagree"][0]["target"] == "found:2.0"
-    assert res["disagree"][0]["mine"]["verdict"] == "wrong"
-    assert res["disagree"][0]["theirs"]["verdict"] == "ok"
+    assert res["disagree"][0]["mine"]["verdict"] == "incorrect"
+    assert res["disagree"][0]["theirs"]["verdict"] == "correct"
     assert res["only_mine"][0]["target"] == "found:3.0"
     assert res["only_mine"][0]["theirs"] is None
     assert [x["target"] for x in res["only_theirs"]] == ["found:4.0", "found:5.0"]
@@ -392,7 +409,7 @@ def test_published_client_local_drafts_in_node(tmp_path: Path) -> None:
     const roClient = await connect(process.env.PUB_URL);
     let roErr = null;
     try {
-      await roClient.review("found", "found:1.0", "ok");
+      await roClient.review("found", "found:1.0", "correct");
     } catch (e) {
       roErr = { code: e.code ?? null, message: String(e.message || e) };
     }
@@ -407,13 +424,13 @@ def test_published_client_local_drafts_in_node(tmp_path: Path) -> None:
     const watchEvents = [];
     const stopWatch = client.watch((rev) => watchEvents.push(rev));
 
-    // Update verdict on found:1.0 (wrong -> ok) to verify exportPatch collapses to 1 latest entry
-    const r0 = await client.review("found", "found:1.0", "wrong", { aspect: "vendor", note: "initial" });
-    const r1 = await client.review("found", "found:1.0", "ok", { aspect: "vendor", note: "exact match" });
-    const r2 = await client.review("found", "found:2.0", "wrong", { note: "wrong company" });
-    // Retract found:9.0 (ok -> retracted) to verify exportPatch preserves the single retracted entry
-    await client.review("found", "found:9.0", "ok", { note: "temp" });
-    await client.review("found", "found:9.0", "retracted", { note: "withdrawn" });
+    // Update verdict on found:1.0 (incorrect -> correct) to verify exportPatch collapses to 1 latest entry
+    const r0 = await client.review("found", "found:1.0", "incorrect", { aspect: "vendor", note: "initial" });
+    const r1 = await client.review("found", "found:1.0", "correct", { aspect: "vendor", note: "exact match" });
+    const r2 = await client.review("found", "found:2.0", "incorrect", { note: "wrong company" });
+    // Clear found:9.0 (correct -> cleared) to verify exportPatch preserves the single cleared entry
+    await client.review("found", "found:9.0", "correct", { note: "temp" });
+    await client.review("found", "found:9.0", "cleared", { note: "withdrawn" });
 
     const drafts = await client.draftReviews();
     const exported = await client.exportPatch();
@@ -426,9 +443,9 @@ def test_published_client_local_drafts_in_node(tmp_path: Path) -> None:
       reviewer: "bob",
       created_at: "2026-05-01T12:30:00.000Z",
       reviews: [
-        { layer: "found", target: "found:1.0", verdict: "ok", aspect: "vendor" },
-        { layer: "found", target: "found:2.0", verdict: "ok" },
-        { layer: "found", target: "found:3.0", verdict: "unsure" },
+        { layer: "found", target: "found:1.0", verdict: "correct", aspect: "vendor" },
+        { layer: "found", target: "found:2.0", verdict: "correct" },
+        { layer: "found", target: "found:3.0", verdict: "uncertain" },
       ],
     };
     const bobHash = await encodePatchUrl(bobPatch);
@@ -483,11 +500,11 @@ def test_published_client_local_drafts_in_node(tmp_path: Path) -> None:
     assert res["exported"]["format"] == "laceleaf-patch@1"
     assert res["exported"]["base_edition"] == edition_id
     assert res["exported"]["reviewer"] == "alice"
-    # Collapsed from 5 append-log entries to 3: found:1.0 (ok), found:2.0 (wrong), found:9.0 (retracted)
+    # Collapsed from 5 append-log entries to 3: found:1.0 (correct), found:2.0 (incorrect), found:9.0 (cleared)
     assert [(r["target"], r["verdict"], r["note"]) for r in res["exported"]["reviews"]] == [
-        ("found:1.0", "ok", "exact match"),
-        ("found:2.0", "wrong", "wrong company"),
-        ("found:9.0", "retracted", "withdrawn"),
+        ("found:1.0", "correct", "exact match"),
+        ("found:2.0", "incorrect", "wrong company"),
+        ("found:9.0", "cleared", "withdrawn"),
     ]
     assert res["downloadedFilename"] == "alice.json"
     assert res["downloadedMatchesExport"] is True
@@ -513,10 +530,10 @@ window.__runPhase1 = async () => {
   const refs = found.rows.map((r) => r[0]);
 
   const trickyNote = "confirmed 'Flock' \\ path \u0000 '); DROP TABLE \"found\"; --";
-  // First mark wrong then update to ok to verify draft_reviews collapses to 1 row
-  await client.review("found", refs[0], "wrong", { aspect: "vendor", note: "initial mistake" });
-  const r1 = await client.review("found", refs[0], "ok", { aspect: "vendor", note: trickyNote });
-  const r2 = await client.review("found", refs[1], "wrong", { aspect: "vendor", note: "wrong vendor" });
+  // First mark incorrect then update to correct to verify draft_reviews collapses to 1 row
+  await client.review("found", refs[0], "incorrect", { aspect: "vendor", note: "initial mistake" });
+  const r1 = await client.review("found", refs[0], "correct", { aspect: "vendor", note: trickyNote });
+  const r2 = await client.review("found", refs[1], "incorrect", { aspect: "vendor", note: "wrong vendor" });
   const drafts = await client.draftReviews();
   const sqlDrafts = await client.query(
     'SELECT layer, target, verdict, aspect, note, reviewer FROM "draft_reviews" ORDER BY target',
@@ -530,9 +547,9 @@ window.__runPhase1 = async () => {
     reviewer: "bob",
     created_at: "2026-05-01T14:00:00.000Z",
     reviews: [
-      { layer: "found", target: refs[0], verdict: "ok", aspect: "vendor", note: bobNote },
-      { layer: "found", target: refs[1], verdict: "ok", aspect: "vendor", note: "looks fine to bob" },
-      { layer: "found", target: refs[2], verdict: "unsure", aspect: "vendor", note: "needs check" },
+      { layer: "found", target: refs[0], verdict: "correct", aspect: "vendor", note: bobNote },
+      { layer: "found", target: refs[1], verdict: "correct", aspect: "vendor", note: "looks fine to bob" },
+      { layer: "found", target: refs[2], verdict: "uncertain", aspect: "vendor", note: "needs check" },
     ],
   };
   const bobHash = await encodePatchUrl(bobPatch);
@@ -596,7 +613,7 @@ window.__runPhase2AfterReload = async () => {
     reviewer: "carol",
     created_at: "2026-05-01T14:05:00.000Z",
     reviews: [
-      { layer: "found", target: loaded.patch.reviews[0].target, verdict: "ok", aspect: "vendor", note: "carol ok" },
+      { layer: "found", target: loaded.patch.reviews[0].target, verdict: "correct", aspect: "vendor", note: "carol correct" },
     ],
   };
   await client.loadPeerPatch(carolPatch);
@@ -676,8 +693,8 @@ def _assert_e2e_results(p1: dict, p2: dict, expected_edition: str) -> None:
     assert "\x00" in p1["trickyNote"] and "DROP TABLE" in p1["trickyNote"]
     # draft_reviews collapses the updated refs[0] review to 1 row and preserves NUL + quotes + SQLi text verbatim
     assert p1["sqlDrafts"]["rows"] == [
-        ["found", p1["refs"][0], "ok", "vendor", p1["trickyNote"], "alice"],
-        ["found", p1["refs"][1], "wrong", "vendor", "wrong vendor", "alice"],
+        ["found", p1["refs"][0], "correct", "vendor", p1["trickyNote"], "alice"],
+        ["found", p1["refs"][1], "incorrect", "vendor", "wrong vendor", "alice"],
     ]
     assert p1["bobHash"].startswith("#patch=")
 
@@ -685,15 +702,15 @@ def _assert_e2e_results(p1: dict, p2: dict, expected_edition: str) -> None:
     assert p2["editionIsManifest"] is True and p2["editionId"] == expected_edition
     assert p2["persistedLogCount"] == 3
     assert p2["sqlPersisted"]["rows"] == [
-        [p1["refs"][0], "ok", "alice", p1["trickyNote"]],
-        [p1["refs"][1], "wrong", "alice", "wrong vendor"],
+        [p1["refs"][0], "correct", "alice", p1["trickyNote"]],
+        [p1["refs"][1], "incorrect", "alice", "wrong vendor"],
     ]
     assert p2["loadedSummary"] == {"agree": 1, "disagree": 1, "only_mine": 0, "only_theirs": 1, "total": 3}
     assert p2["cmpSummary"] == p2["loadedSummary"]
     assert p2["joined"]["rows"] == [
-        [1, "ok", "ok", "agree"],
-        [2, "wrong", "ok", "disagree"],
-        [3, None, "unsure", "only_theirs"],
+        [1, "correct", "correct", "agree"],
+        [2, "incorrect", "correct", "disagree"],
+        [3, None, "uncertain", "only_theirs"],
     ]
     assert "\x00" in p2["peerNote"] and p2["peerNote"] == p1["bobNote"]
     assert p2["peerReviewers"] == ["bob", "carol"]

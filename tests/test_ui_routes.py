@@ -1772,7 +1772,7 @@ def test_post_adapter_wsgi(b: laceleaf.Bucket) -> None:
     assert st == "200 OK" and json.loads(out)["added"] == 1
     assert b["items"].filter("id = 2").rows()[0]["name"] == large_text
 
-    big_rev_body = json.dumps({"layer": "ex", "target": "src:1.0", "verdict": "ok", "note": large_text}).encode("utf-8")
+    big_rev_body = json.dumps({"layer": "ex", "target": "src:1.0", "verdict": "correct", "note": large_text}).encode("utf-8")
     assert len(big_rev_body) > 1_048_576
     st, out = wsgi_call("POST", "/laceleaf/reviews", big_rev_body, {"CONTENT_TYPE": "application/json"})
     assert st == "200 OK"
@@ -1885,7 +1885,7 @@ def test_post_adapter_asgi(b: laceleaf.Bucket) -> None:
         assert st_a == 200 and json.loads(out_a)["added"] == 1
         assert b["items"].filter("id = 3").rows()[0]["name"] == large_text
 
-        big_rev = json.dumps({"layer": "ex", "target": "src:1.0", "verdict": "ok", "note": large_text}).encode("utf-8")
+        big_rev = json.dumps({"layer": "ex", "target": "src:1.0", "verdict": "correct", "note": large_text}).encode("utf-8")
         assert len(big_rev) > 1_048_576
         mid_r = len(big_rev) // 2
         st_a, out_a = await asgi_call(
@@ -2026,7 +2026,7 @@ def test_large_post_and_protocol_errors_http_server(b: laceleaf.Bucket) -> None:
     thread.start()
     large_text = "h" * 1_260_000
     body_rows = json.dumps({"rows": [{"id": 2, "name": large_text}]}).encode("utf-8")
-    body_rev = json.dumps({"layer": "ex", "target": "src:1.0", "verdict": "ok", "note": large_text}).encode("utf-8")
+    body_rev = json.dumps({"layer": "ex", "target": "src:1.0", "verdict": "correct", "note": large_text}).encode("utf-8")
     assert len(body_rows) > 1_048_576 and len(body_rev) > 1_048_576
     try:
         # 1. >1 MiB table rows & reviews POST succeed and keep keep-alive connection clean.
@@ -2100,7 +2100,7 @@ def test_large_post_wsgi_live_server(b: laceleaf.Bucket) -> None:
     wsgi_thread.start()
     large_text = "w" * 1_260_000
     body_rows = json.dumps({"rows": [{"id": 2, "name": large_text}]}).encode("utf-8")
-    body_rev = json.dumps({"layer": "ex", "target": "src:1.0", "verdict": "ok", "note": large_text}).encode("utf-8")
+    body_rev = json.dumps({"layer": "ex", "target": "src:1.0", "verdict": "correct", "note": large_text}).encode("utf-8")
     assert len(body_rows) > 1_048_576 and len(body_rev) > 1_048_576
     try:
         conn_w = http.client.HTTPConnection("127.0.0.1", wsgi_port, timeout=5)
@@ -2226,7 +2226,7 @@ def test_reviews_route_happy_path_and_query_visibility(b: laceleaf.Bucket) -> No
         {
             "layer": "ex",
             "target": items["cat"],
-            "verdict": "ok",
+            "verdict": "correct",
             "aspect": "name",
             "note": "verified spelling",
             "reviewer": "ana",
@@ -2247,7 +2247,7 @@ def test_reviews_route_happy_path_and_query_visibility(b: laceleaf.Bucket) -> No
     )
     assert q_view.status == 200
     assert json.loads(q_view.to_bytes())["rows"] == [
-        [d1["review_id"], "src:2.0", items["cat"], "name", "ana", "ok", "verified spelling", sample_name, "current", "ok"]
+        [d1["review_id"], "src:2.0", items["cat"], "name", "ana", "correct", "verified spelling", sample_name, "current", "correct"]
     ]
     q_raw = _post_json(b, "/laceleaf/query", {"sql": "SELECT count(*) FROM reviews"})
     assert q_raw.status == 200 and json.loads(q_raw.to_bytes())["rows"] == [[1]]
@@ -2257,18 +2257,18 @@ def test_reviews_route_happy_path_and_query_visibility(b: laceleaf.Bucket) -> No
     r2 = _post_json(
         b,
         "/laceleaf/reviews",
-        {"layer": "ex", "target": "src:3.0", "verdict": "wrong", "sample": None},
+        {"layer": "ex", "target": "src:3.0", "verdict": "incorrect", "sample": None},
     )
     assert r2.status == 200 and _hdrs(r2)["cache-control"] == "no-store"
     d2 = json.loads(r2.to_bytes())
     assert d2["review_id"] > d1["review_id"] and d2["revision"] == b.revision > rev1
 
-    # 3. Retraction withdraws the earlier verdict in ex_reviews while preserving history in reviews
+    # 3. Clearing withdraws the earlier verdict in ex_reviews while preserving history in reviews
     rev2 = b.revision
     r3 = _post_json(
         b,
         "/laceleaf/reviews",
-        {"layer": "ex", "target": items["cat"], "verdict": "retracted", "aspect": "name", "reviewer": "ana"},
+        {"layer": "ex", "target": items["cat"], "verdict": "cleared", "aspect": "name", "reviewer": "ana"},
     )
     assert r3.status == 200 and _hdrs(r3)["cache-control"] == "no-store"
     d3 = json.loads(r3.to_bytes())
@@ -2280,14 +2280,14 @@ def test_reviews_route_happy_path_and_query_visibility(b: laceleaf.Bucket) -> No
         {"sql": "SELECT unit, item, verdict FROM ex_reviews ORDER BY review_id"},
     )
     assert q_after.status == 200
-    assert json.loads(q_after.to_bytes())["rows"] == [["src:3.0", "", "wrong"]]
+    assert json.loads(q_after.to_bytes())["rows"] == [["src:3.0", "", "incorrect"]]
     q_raw2 = _post_json(b, "/laceleaf/query", {"sql": "SELECT count(*) FROM reviews"})
     assert q_raw2.status == 200 and json.loads(q_raw2.to_bytes())["rows"] == [[3]]
 
 
 def test_reviews_route_methods_csrf_and_readonly(b: laceleaf.Bucket) -> None:
     items = _populate_reviewable_layer(b)
-    valid_body = json.dumps({"layer": "ex", "target": items["cat"], "verdict": "ok"}).encode("utf-8")
+    valid_body = json.dumps({"layer": "ex", "target": items["cat"], "verdict": "correct"}).encode("utf-8")
     rev0 = b.revision
 
     # Method guard: GET, HEAD, PUT, DELETE -> 405 with Allow: POST
@@ -2349,7 +2349,7 @@ def test_reviews_route_methods_csrf_and_readonly(b: laceleaf.Bucket) -> None:
     b.snapshot("ro")
     with laceleaf.open(b.path, snapshot="ro") as ro:
         ro_rev = ro.revision
-        r_ro = _post_json(ro, "/laceleaf/reviews", {"layer": "ex", "target": items["cat"], "verdict": "ok"})
+        r_ro = _post_json(ro, "/laceleaf/reviews", {"layer": "ex", "target": items["cat"], "verdict": "correct"})
         assert r_ro.status == 403 and _hdrs(r_ro)["cache-control"] == "no-store"
         assert json.loads(r_ro.to_bytes())["error"]["code"] == "read_only"
         assert ro.revision == ro_rev
@@ -2376,21 +2376,21 @@ def test_reviews_route_validation_domain_errors_and_busy(
 
     # Strict schema validation -> 400 invalid_argument
     bad_payloads: list[dict[str, Any]] = [
-        {"target": items["cat"], "verdict": "ok"},
-        {"layer": "ex", "verdict": "ok"},
+        {"target": items["cat"], "verdict": "correct"},
+        {"layer": "ex", "verdict": "correct"},
         {"layer": "ex", "target": items["cat"]},
-        {"layer": "", "target": items["cat"], "verdict": "ok"},
-        {"layer": "   ", "target": items["cat"], "verdict": "ok"},
-        {"layer": "ex", "target": "", "verdict": "ok"},
+        {"layer": "", "target": items["cat"], "verdict": "correct"},
+        {"layer": "   ", "target": items["cat"], "verdict": "correct"},
+        {"layer": "ex", "target": "", "verdict": "correct"},
         {"layer": "ex", "target": items["cat"], "verdict": ""},
-        {"layer": 123, "target": items["cat"], "verdict": "ok"},
-        {"layer": "ex", "target": True, "verdict": "ok"},
+        {"layer": 123, "target": items["cat"], "verdict": "correct"},
+        {"layer": "ex", "target": True, "verdict": "correct"},
         {"layer": "ex", "target": items["cat"], "verdict": None},
-        {"layer": "ex", "target": items["cat"], "verdict": "ok", "aspect": None},
-        {"layer": "ex", "target": items["cat"], "verdict": "ok", "note": 123},
-        {"layer": "ex", "target": items["cat"], "verdict": "ok", "reviewer": False},
-        {"layer": "ex", "target": items["cat"], "verdict": "ok", "sample": 5},
-        {"layer": "ex", "target": items["cat"], "verdict": "ok", "extra": "nope"},
+        {"layer": "ex", "target": items["cat"], "verdict": "correct", "aspect": None},
+        {"layer": "ex", "target": items["cat"], "verdict": "correct", "note": 123},
+        {"layer": "ex", "target": items["cat"], "verdict": "correct", "reviewer": False},
+        {"layer": "ex", "target": items["cat"], "verdict": "correct", "sample": 5},
+        {"layer": "ex", "target": items["cat"], "verdict": "correct", "extra": "nope"},
     ]
     for payload in bad_payloads:
         r = _post_json(b, "/laceleaf/reviews", payload)
@@ -2401,10 +2401,14 @@ def test_reviews_route_validation_domain_errors_and_busy(
     # Domain errors from bucket.review -> 400 / 404
     for payload, expected_status, expected_code in (
         ({"layer": "ex", "target": items["cat"], "verdict": "fine"}, 400, "invalid_argument"),
-        ({"layer": "src", "target": "src:1.0", "verdict": "ok"}, 400, "invalid_argument"),
-        ({"layer": "recipe", "target": "src:1.0", "verdict": "ok"}, 400, "invalid_argument"),
-        ({"layer": "ex", "target": "nope:1.0", "verdict": "ok"}, 404, "not_found"),
-        ({"layer": "ex", "target": outside_sample, "verdict": "ok", "sample": sample_name}, 400, "invalid_argument"),
+        ({"layer": "ex", "target": items["cat"], "verdict": "ok"}, 400, "invalid_argument"),
+        ({"layer": "ex", "target": items["cat"], "verdict": "wrong"}, 400, "invalid_argument"),
+        ({"layer": "ex", "target": items["cat"], "verdict": "unsure"}, 400, "invalid_argument"),
+        ({"layer": "ex", "target": items["cat"], "verdict": "retracted"}, 400, "invalid_argument"),
+        ({"layer": "src", "target": "src:1.0", "verdict": "correct"}, 400, "invalid_argument"),
+        ({"layer": "recipe", "target": "src:1.0", "verdict": "correct"}, 400, "invalid_argument"),
+        ({"layer": "ex", "target": "nope:1.0", "verdict": "correct"}, 404, "not_found"),
+        ({"layer": "ex", "target": outside_sample, "verdict": "correct", "sample": sample_name}, 400, "invalid_argument"),
     ):
         r = _post_json(b, "/laceleaf/reviews", payload)
         assert r.status == expected_status, f"expected {expected_status} for {payload!r}, got {r.status}"
@@ -2418,7 +2422,7 @@ def test_reviews_route_validation_domain_errors_and_busy(
         raise sqlite3.OperationalError("database is locked")
 
     monkeypatch.setattr(b.core.catalog, "write", _raise_locked)
-    r_busy = _post_json(b, "/laceleaf/reviews", {"layer": "ex", "target": items["cat"], "verdict": "ok"})
+    r_busy = _post_json(b, "/laceleaf/reviews", {"layer": "ex", "target": items["cat"], "verdict": "correct"})
     assert r_busy.status == 503 and _hdrs(r_busy)["retry-after"] == "1"
     assert _hdrs(r_busy)["cache-control"] == "no-store"
     assert json.loads(r_busy.to_bytes())["error"]["code"] == "bucket_busy"
@@ -2453,7 +2457,7 @@ def test_table_rows_blocks_managed_review_tables(b: laceleaf.Bucket) -> None:
 
     # After `reviews` and `review_samples` exist -> still 403 forbidden, zero mutation
     sample_name = b.review_sample("ex", 2, seed=0, name="s1")
-    r_rev = _post_json(b, "/laceleaf/reviews", {"layer": "ex", "target": items["cat"], "verdict": "ok"})
+    r_rev = _post_json(b, "/laceleaf/reviews", {"layer": "ex", "target": items["cat"], "verdict": "correct"})
     assert r_rev.status == 200
     rev_after = b.revision
     reviews_count = b.sql("SELECT count(*) FROM reviews").fetchone()[0]
@@ -2494,7 +2498,7 @@ def test_reviews_route_http_server_and_wsgi_smoke(b: laceleaf.Bucket) -> None:
         try:
             rev0 = b.revision
             body = json.dumps(
-                {"layer": "ex", "target": items["cat"], "verdict": "ok", "aspect": "name", "note": "via http", "reviewer": "ed"}
+                {"layer": "ex", "target": items["cat"], "verdict": "correct", "aspect": "name", "note": "via http", "reviewer": "ed"}
             ).encode("utf-8")
             conn.request(
                 "POST",
@@ -2516,7 +2520,7 @@ def test_reviews_route_http_server_and_wsgi_smoke(b: laceleaf.Bucket) -> None:
             conn.request("POST", "/laceleaf/query", body=q_body, headers={"Content-Type": "application/json"})
             rq = conn.getresponse()
             assert rq.status == 200
-            assert json.loads(rq.read())["rows"] == [[data["review_id"], "ok", "via http", "ed"]]
+            assert json.loads(rq.read())["rows"] == [[data["review_id"], "correct", "via http", "ed"]]
 
             conn.request("GET", "/laceleaf/reviews")
             r405 = conn.getresponse()
@@ -2539,7 +2543,7 @@ def test_reviews_route_http_server_and_wsgi_smoke(b: laceleaf.Bucket) -> None:
 
     # WSGI smoke check
     captured: list[str] = []
-    w_body = json.dumps({"layer": "ex", "target": "src:3.0", "verdict": "unsure"}).encode("utf-8")
+    w_body = json.dumps({"layer": "ex", "target": "src:3.0", "verdict": "uncertain"}).encode("utf-8")
     out = b"".join(
         wsgi_app(b)(
             {
@@ -2565,7 +2569,7 @@ def test_dispatch_accepts_large_post_bodies(b: laceleaf.Bucket) -> None:
     rev0 = b.revision
     large_note = "a" * 1_260_000
 
-    big_rev_body = json.dumps({"layer": "ex", "target": "src:1.0", "verdict": "ok", "note": large_note}).encode("utf-8")
+    big_rev_body = json.dumps({"layer": "ex", "target": "src:1.0", "verdict": "correct", "note": large_note}).encode("utf-8")
     assert len(big_rev_body) > 1_048_576
     r_big = dispatch(b, "POST", "/laceleaf/reviews", headers={"Content-Type": "application/json"}, body=big_rev_body)
     assert r_big is not None and r_big.status == 200 and _hdrs(r_big)["cache-control"] == "no-store"
@@ -2586,7 +2590,7 @@ def test_reviews_route_surrogates_prefix_and_asgi(b: laceleaf.Bucket) -> None:
 
     # Lone UTF-16 surrogates in JSON string fields -> 400 invalid_argument (never unhandled TypeError)
     for field in ("aspect", "note", "reviewer", "sample", "layer", "target", "verdict"):
-        base = {"layer": "ex", "target": "src:1.0", "verdict": "ok"}
+        base = {"layer": "ex", "target": "src:1.0", "verdict": "correct"}
         raw = json.dumps(base).rstrip("}").encode("ascii")
         if field in base:
             other = {k: v for k, v in base.items() if k != field}
@@ -2599,13 +2603,13 @@ def test_reviews_route_surrogates_prefix_and_asgi(b: laceleaf.Bucket) -> None:
         assert err["code"] == "invalid_argument" and "UTF-8" in err["message"]
 
     # Empty string sample -> 400 invalid_argument
-    r_empty_sample = _post_json(b, "/laceleaf/reviews", {"layer": "ex", "target": items["cat"], "verdict": "ok", "sample": ""})
+    r_empty_sample = _post_json(b, "/laceleaf/reviews", {"layer": "ex", "target": items["cat"], "verdict": "correct", "sample": ""})
     assert r_empty_sample.status == 400 and _hdrs(r_empty_sample)["cache-control"] == "no-store"
     assert json.loads(r_empty_sample.to_bytes())["error"]["code"] == "invalid_argument"
     assert b.revision == rev0 and "reviews" not in b.names()
 
     # Custom prefixes on POST <prefix>/reviews
-    payload = json.dumps({"layer": "ex", "target": items["cat"], "verdict": "ok"}).encode("utf-8")
+    payload = json.dumps({"layer": "ex", "target": items["cat"], "verdict": "correct"}).encode("utf-8")
     for path, prefix in (("/app/laceleaf/reviews", "/app/laceleaf"), ("/reviews", "/")):
         prev_rev = b.revision
         r_pref = dispatch(b, "POST", path, headers={"Content-Type": "application/json"}, body=payload, prefix=prefix)
@@ -2618,7 +2622,7 @@ def test_reviews_route_surrogates_prefix_and_asgi(b: laceleaf.Bucket) -> None:
 
     async def run_asgi() -> tuple[int, dict[str, str], bytes]:
         events: list[dict[str, Any]] = []
-        raw = json.dumps({"layer": "ex", "target": "src:3.0", "verdict": "ok", "note": "via asgi"}).encode("utf-8")
+        raw = json.dumps({"layer": "ex", "target": "src:3.0", "verdict": "correct", "note": "via asgi"}).encode("utf-8")
         chunks = [raw[:12], raw[12:]]
         idx = 0
 

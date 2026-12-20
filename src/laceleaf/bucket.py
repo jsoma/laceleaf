@@ -1478,13 +1478,13 @@ class Bucket:
 
         `target` is a row of the layer (`"people:3.0"`: judge that output) or an input unit (`"pages:12.0"`: judge
         everything the tool made for it, which is the way to review a unit where nothing was found). `verdict` is
-        `ok`, `wrong`, `unsure` or `retracted` (withdraws this reviewer's earlier verdict on the same target and
-        aspect). `aspect` is `""` for the whole result, a column (`"amount"`) or any named check (`"quote supports
+        `correct`, `incorrect`, `uncertain` or `cleared` (withdraws this reviewer's earlier verdict on the same target
+        and aspect). `aspect` is `""` for the whole result, a column (`"amount"`) or any named check (`"quote supports
         claim"`). `reviewer` is whatever name the caller passes; laceleaf never fills it in. Reviews are appended to
         the `reviews` table and never overwritten; the `<layer>_reviews` view shows the latest verdict per (unit,
         item, aspect, reviewer), whether it still applies after reruns (`match`: current, carried, needs_recheck,
-        gone) and `outcome` (`disputed` when reviewers disagree on ok vs wrong). Dropping the layer drops the view;
-        the `reviews` rows stay.
+        gone) and `outcome` (`disputed` when reviewers disagree on correct vs incorrect). Dropping the layer drops the
+        view; the `reviews` rows stay.
         """
         self.writable()
         return reviews_mod.review(

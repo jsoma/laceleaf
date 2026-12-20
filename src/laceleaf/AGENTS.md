@@ -82,7 +82,7 @@ In an HTTP handler’s `do_GET`, use `if ui.handle_http(self, b): return` to ser
 
 1. Use `b.sync_folder` for changing folders (bucket beside or inside `--data`), and write a `@laceleaf.tool` (`help(laceleaf.tool)`) for unsupported formats instead of bypassing the bucket.
 2. Use `laceleaf` for PDF text, OCR, search, page images, and transcription, and `laceleaf.ui` for highlight boxes, players, transcripts, and citation cards; do not reimplement them.
-3. Save user edits in a keyed table (`mode="append"`), not JSON sidecars; pass `types=` only to pre-create an empty table (or when a first batch is all None). Record a person's verdict on a result (ok / wrong, a note, per column) with `b.review(layer, ref, verdict)`, not a table of your own, so every tool reads it from `<layer>_reviews`.
+3. Save user edits in a keyed table (`mode="append"`), not JSON sidecars; pass `types=` only to pre-create an empty table (or when a first batch is all None). Record a person's verdict on a result (correct / incorrect, a note, per column) with `b.review(layer, ref, verdict)`, not a table of your own, so every tool reads it from `<layer>_reviews`.
 4. Finish OCR before serving if startup search needs scans (`read_pages(..., ocr=None)` only when partial search is fine).
 5. Search: bare words AND, `OR` for any, quote `"phrases"`. Index rows with `rel.rows()[0]`, not `rel[0]`.
 6. Only `laceleaf`, `laceleaf_tools` (alias `laceleaf.tools`), `laceleaf.ui`, and `laceleaf.offline` are public.

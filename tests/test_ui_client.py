@@ -88,7 +88,7 @@ await step("project", () => client.query('SELECT count(*) AS n FROM sub.proj_wor
 await step("save", () => client.save("items", [{ id: 3, name: "gamma" }], { key: "id" }));
 await step("review", async () => {
   const target = (await client.query('SELECT unit_ref FROM "found" LIMIT 1')).rows[0][0];
-  const res = await client.review("found", target, "ok", {
+  const res = await client.review("found", target, "correct", {
     aspect: "vendor",
     note: "verified on page 1",
     reviewer: "alice",
@@ -101,7 +101,7 @@ await step("review", async () => {
 });
 await step("saveReviewsForbidden", async () => {
   try {
-    await client.save("reviews", [{ review_id: 99, verdict: "ok" }], { key: "review_id" });
+    await client.save("reviews", [{ review_id: 99, verdict: "correct" }], { key: "review_id" });
     return { resolved: true };
   } catch (e) {
     return { status: e.status ?? null, code: e.code ?? null, message: String(e.message) };
@@ -110,7 +110,7 @@ await step("saveReviewsForbidden", async () => {
 await step("saveLarge", () => client.save("items", [{ id: 4, name: "\u00e9".repeat(600000) }], { key: "id" }));
 await step("reviewLarge", async () => {
   const target = (await client.query('SELECT unit_ref FROM "found" LIMIT 1')).rows[0][0];
-  return client.review("found", target, "ok", { note: "\u00e9".repeat(600000) });
+  return client.review("found", target, "correct", { note: "\u00e9".repeat(600000) });
 });
 await step("watch", async () => {
   let fired = null;
@@ -279,7 +279,7 @@ await step("save", async () => {
   catch (e) { return { rejected: e.message }; }
 });
 await step("review", async () => {
-  try { await client.review("found", "found:1.0", "ok"); return { resolved: true }; }
+  try { await client.review("found", "found:1.0", "correct"); return { resolved: true }; }
   catch (e) { return { rejected: e.message }; }
 });
 out.watchStop = typeof client.watch(() => {});
@@ -456,7 +456,7 @@ def test_client_against_live_bucket(tmp_path: Path) -> None:
         assert r["review"]["review_id"] == 1
         assert r["review"]["revision"] > r["save"]["revision"]
         assert r["review"]["recorded"]["columns"] == ["verdict", "aspect", "note", "reviewer", "match"]
-        assert r["review"]["recorded"]["rows"] == [["ok", "vendor", "verified on page 1", "alice", "current"]]
+        assert r["review"]["recorded"]["rows"] == [["correct", "vendor", "verified on page 1", "alice", "current"]]
         assert r["saveReviewsForbidden"] == {
             "status": 403,
             "code": "forbidden",

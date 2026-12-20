@@ -822,7 +822,7 @@ out.query = await client.query('SELECT file, summary, tag, unit_ref FROM "extrac
 
 // 5. Submit a review on the extracted unit_ref
 const unitRef = out.query.rows[0][3];
-out.review = await client.review("extracted", unitRef, "ok", {{ note: "looks accurate", reviewer: "qa" }});
+out.review = await client.review("extracted", unitRef, "correct", {{ note: "looks accurate", reviewer: "qa" }});
 
 // 6. Export CSV by table name AND by parameterized SQL
 out.csvTable = await client.downloadCsv("extracted", {{ filename: "extracted_table.csv" }});
