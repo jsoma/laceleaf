@@ -58,13 +58,44 @@ fn pointer_key(key: &str) -> String {
 pub fn tokens(sql: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let chars: Vec<char> = sql.chars().collect();
+    let n = chars.len();
     let mut i = 0;
-    while i < chars.len() {
+    while i < n {
         let c = chars[i];
-        if c == '"' {
+        let next = chars.get(i + 1).copied();
+        if c == '\'' {
+            i += 1;
+            while i < n {
+                if chars[i] == '\'' {
+                    if chars.get(i + 1) == Some(&'\'') {
+                        i += 2;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            i += 1;
+        } else if c == '-' && next == Some('-') {
+            while i < n && chars[i] != '\n' {
+                i += 1;
+            }
+        } else if c == '/' && next == Some('*') {
+            i += 2;
+            while i < n && !(chars[i] == '*' && chars.get(i + 1) == Some(&'/')) {
+                i += 1;
+            }
+            i += 2;
+        } else if c == '$' && next == Some('$') {
+            i += 2;
+            while i < n && !(chars[i] == '$' && chars.get(i + 1) == Some(&'$')) {
+                i += 1;
+            }
+            i += 2;
+        } else if c == '"' {
             let mut s = String::new();
             i += 1;
-            while i < chars.len() {
+            while i < n {
                 if chars[i] == '"' {
                     if chars.get(i + 1) == Some(&'"') {
                         s.push('"');
@@ -80,7 +111,7 @@ pub fn tokens(sql: &str) -> BTreeSet<String> {
             i += 1;
         } else if c.is_alphabetic() || c == '_' {
             let start = i;
-            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '$') {
+            while i < n && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '$') {
                 i += 1;
             }
             out.insert(chars[start..i].iter().collect::<String>().to_lowercase());
@@ -124,6 +155,24 @@ fn load(conn: &Connection, name: &str, columns: &[&str], rows: Vec<Vec<Option<St
     Ok(())
 }
 
+/// Like `load`, but `columns` pairs each name with a DuckDB type; text is staged and cast once.
+fn load_typed(conn: &Connection, name: &str, columns: &[(&str, &str)], rows: Vec<Vec<Option<String>>>) -> CoreResult<()> {
+    let stage = format!("__ll_stage_{name}");
+    let names: Vec<&str> = columns.iter().map(|(c, _)| *c).collect();
+    load(conn, &stage, &names, rows)?;
+    let casts: Vec<String> =
+        columns.iter().map(|(c, t)| format!("CAST({0} AS {t}) AS {0}", ident(c))).collect();
+    conn.execute_batch(&format!(
+        "CREATE TEMP TABLE {} AS SELECT {} FROM {}; DROP TABLE {};",
+        ident(name),
+        casts.join(", "),
+        ident(&stage),
+        ident(&stage)
+    ))
+    .map_err(duck)?;
+    Ok(())
+}
+
 fn s(v: &str) -> Option<String> {
     Some(v.to_string())
 }
@@ -138,13 +187,20 @@ fn empty_select(rel: &RelationMeta, extra: &[(&str, &str)]) -> String {
     format!("SELECT {} WHERE false", cols.join(", "))
 }
 
+/// Override-side key columns get positional names so a key called `field` or `value_json` cannot collide.
+fn ov_key(i: usize) -> String {
+    ident(&format!("__ll_k{i}"))
+}
+
+/// Match a row alias `left` (real key names) to an override alias `right` (positional key names).
 fn key_match(rel: &RelationMeta, left: &str, right: &str) -> String {
     if rel.key_cols.is_empty() {
         return "false".into();
     }
     rel.key_cols
         .iter()
-        .map(|k| format!("{left}.{0} IS NOT DISTINCT FROM {right}.{0}", ident(k)))
+        .enumerate()
+        .map(|(i, k)| format!("{left}.{} IS NOT DISTINCT FROM {right}.{}", ident(k), ov_key(i)))
         .collect::<Vec<_>>()
         .join(" AND ")
 }
@@ -192,7 +248,7 @@ fn create_bulk(conn: &Connection, snap: &CatalogSnapshot, rel: &RelationMeta) ->
         .enumerate()
         .map(|(i, k)| {
             let ty = rel.schema.iter().find(|c| &c.name == k).map(|c| c.col_type.as_str()).unwrap_or("VARCHAR");
-            format!("{} AS {}", json_typed("subject_key_json", &format!("/{i}"), ty), ident(k))
+            format!("{} AS {}", json_typed("subject_key_json", &format!("/{i}"), ty), ov_key(i))
         })
         .collect();
     let key_select = if key_exprs.is_empty() { String::new() } else { format!("{}, ", key_exprs.join(", ")) };
@@ -320,7 +376,9 @@ fn create_saved_views(conn: &Connection, views: Vec<&RelationMeta>) -> CoreResul
         let mut last_err = String::new();
         for rel in &pending {
             let def = rel.sql_def.as_deref().unwrap_or("SELECT NULL WHERE false");
-            if let Err(e) = conn.execute_batch(&format!("CREATE TEMP VIEW {} AS {def}", ident(&rel.name))) {
+            let def = def.trim().trim_end_matches(';').trim_end();
+            let sql = format!("CREATE TEMP VIEW {} AS SELECT * FROM ({def}\n) AS __ll_view", ident(&rel.name));
+            if let Err(e) = conn.execute(&sql, []) {
                 last_err = format!("saved view {}: {e}", rel.name);
                 failed.push(*rel);
             }
@@ -432,10 +490,20 @@ pub fn install(conn: &Connection, snap: &CatalogSnapshot, sql: &str) -> CoreResu
             continue;
         }
         if name == "reviews" {
-            load(
+            load_typed(
                 conn,
                 name,
-                &["layer", "target", "reviewer", "aspect", "verdict", "note", "expected_results_sig", "reviewed_at", "updated_rev"],
+                &[
+                    ("layer", "VARCHAR"),
+                    ("target", "VARCHAR"),
+                    ("reviewer", "VARCHAR"),
+                    ("aspect", "VARCHAR"),
+                    ("verdict", "VARCHAR"),
+                    ("note", "VARCHAR"),
+                    ("expected_results_sig", "VARCHAR"),
+                    ("reviewed_at", "VARCHAR"),
+                    ("updated_rev", "BIGINT"),
+                ],
                 snap.reviews
                     .iter()
                     .map(|r| {
@@ -454,10 +522,16 @@ pub fn install(conn: &Connection, snap: &CatalogSnapshot, sql: &str) -> CoreResu
                     .collect(),
             )?;
         } else {
-            load(
+            load_typed(
                 conn,
                 name,
-                &["path", "sha256", "size_bytes", "mtime_ns", "unit_ref"],
+                &[
+                    ("path", "VARCHAR"),
+                    ("sha256", "VARCHAR"),
+                    ("size_bytes", "BIGINT"),
+                    ("mtime_ns", "BIGINT"),
+                    ("unit_ref", "VARCHAR"),
+                ],
                 snap.files
                     .iter()
                     .map(|f| {

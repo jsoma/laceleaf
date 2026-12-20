@@ -50,8 +50,8 @@ class Core:
     """One open bucket. Use as a context manager, or call `close()`."""
 
     def __init__(self, path: str | os.PathLike[str], *, read_only: bool = False, lib: str | None = None) -> None:
-        self._lib = _load(lib)
         self._h = _Ptr()
+        self._lib = _load(lib)
         opts = json.dumps({"read_only": read_only}).encode()
         self._check(self._lib.ll_open(os.fsencode(path), opts, c.byref(self._h), c.byref(err := _Ptr())), err)
 

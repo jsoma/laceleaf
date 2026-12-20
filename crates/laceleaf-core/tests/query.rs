@@ -212,3 +212,55 @@ fn an_open_stream_reads_its_own_revision_after_gc_is_refused() {
     let r = rows(&e, &b, "SELECT source_id FROM items");
     assert_eq!(strings(&r, "source_id"), some(&["doc7"]));
 }
+
+#[test]
+fn a_subject_key_named_field_still_gets_its_correction() {
+    let (_d, b) = tape();
+    let e = QueryEngine::open(&b).unwrap();
+    call(&b, json!({"op": "define_relation", "name": "notes", "kind": "bulk", "key_cols": ["field"],
+        "schema": [{"name": "field", "type": "VARCHAR"}, {"name": "caption", "type": "VARCHAR"}]}));
+    call(&b, json!({"op": "commit_bulk_parquet", "relation": "notes", "replaced_unit_ids": ["n1"],
+        "rows": [{"field": "author", "caption": "Alice", "_ll_unit_id": "n1"}]}));
+    call(&b, json!({"op": "write_override", "overwrite": true, "overrides": [
+        {"target_relation": "notes", "subject_key": ["author"], "field": "caption", "value": "Bob"},
+        {"target_relation": "notes", "subject_key": ["editor"], "field": "caption", "value": "Cy"}]}));
+    assert_eq!(strings(&rows(&e, &b, "SELECT caption FROM notes"), "caption"), some(&["Bob"]));
+    let un = rows(&e, &b, "SELECT subject_key_json FROM unmatched_overrides WHERE target_relation = 'notes'");
+    assert_eq!(strings(&un, "subject_key_json").len(), 1);
+}
+
+#[test]
+fn file_sizes_aggregate_as_numbers() {
+    let (d, b) = tape();
+    let src = d.path().join("incoming");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("small.txt"), b"ab").unwrap();
+    std::fs::write(src.join("big.txt"), b"0123456789").unwrap();
+    call(&b, json!({"op": "sync_folder", "folder": src.to_string_lossy()}));
+    let e = QueryEngine::open(&b).unwrap();
+    assert_eq!(ints(&rows(&e, &b, "SELECT max(size_bytes) AS largest FROM files"), "largest"), vec![10]);
+}
+
+#[test]
+fn quotes_inside_literals_and_comments_do_not_hide_relations() {
+    let (_d, b) = tape();
+    let e = QueryEngine::open(&b).unwrap();
+    for sql in [
+        "SELECT '\"' AS quote_char, person FROM people ORDER BY person",
+        "SELECT person -- a \" in a comment\nFROM people ORDER BY person",
+        "SELECT person /* \" */ FROM people ORDER BY person",
+        "SELECT 'it''s \"' AS q, person FROM people ORDER BY person",
+    ] {
+        let r = e.query(&b, sql, None).unwrap_or_else(|err| panic!("{sql}: {err}"));
+        assert_eq!(r.map(|b| b.unwrap().num_rows()).sum::<usize>(), 2, "{sql}");
+    }
+}
+
+#[test]
+fn a_saved_view_cannot_carry_a_second_statement() {
+    let (_d, b) = tape();
+    call(&b, json!({"op": "define_relation", "name": "sneaky", "kind": "view",
+        "sql_def": "SELECT 1 AS x; CREATE TEMP TABLE leaked AS SELECT 2"}));
+    let e = QueryEngine::open(&b).unwrap();
+    assert!(e.query(&b, "SELECT * FROM sneaky", None).is_err());
+}
