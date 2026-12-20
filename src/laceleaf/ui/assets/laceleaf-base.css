@@ -1,0 +1,774 @@
+@layer tabulator, laceleaf;
+
+@layer laceleaf {
+  /* Structural sizing defaults (no theme colours, borders, radii, or font chrome).
+     Load laceleaf-base.css instead of laceleaf-ui.css when bringing Tailwind or your own stylesheet. */
+  :where(:root) {
+    --tp-media-width: 240px;
+    --tp-map-height: 12px;
+    --tp-lane-height: 92px;
+    --tp-compact-height: 36px;
+    --tp-band-height: 30px;
+    --tc-page-width: 240px;
+  }
+
+  /* === laceleaf-base:start === */
+  /* ---------- laceleaf-page-viewer ---------- */
+  laceleaf-page-viewer {
+    display: block;
+    position: relative;
+  }
+
+  laceleaf-page-viewer .laceleaf-page-frame {
+    position: relative;
+    width: 100%;
+  }
+
+  laceleaf-page-viewer .laceleaf-page-image {
+    display: block;
+    width: 100%;
+    height: auto;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-user-drag: none;
+  }
+
+  laceleaf-page-viewer:not([data-state="loaded"]) .laceleaf-page-image,
+  laceleaf-page-viewer:not([data-state="loaded"]) .laceleaf-page-text,
+  laceleaf-page-viewer:not([data-state="loaded"]) .laceleaf-page-boxes {
+    visibility: hidden;
+  }
+
+  laceleaf-page-viewer .laceleaf-page-text {
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    line-height: 1;
+    user-select: text;
+    -webkit-user-select: text;
+    cursor: text;
+  }
+
+  laceleaf-page-viewer .laceleaf-page-text span {
+    position: absolute;
+    white-space: pre;
+    transform-origin: 0 0;
+  }
+
+  laceleaf-page-viewer .laceleaf-page-boxes {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+  }
+
+  laceleaf-page-viewer .laceleaf-page-box {
+    position: absolute;
+    box-sizing: border-box;
+    cursor: pointer;
+    pointer-events: auto;
+  }
+
+  laceleaf-page-viewer .laceleaf-page-caption[hidden],
+  laceleaf-page-viewer .laceleaf-page-note[hidden],
+  laceleaf-page-viewer .laceleaf-page-sources[hidden],
+  laceleaf-page-viewer .laceleaf-page-message:empty {
+    display: none;
+  }
+
+  /* ---------- laceleaf-player ---------- */
+  laceleaf-player {
+    display: grid;
+    grid-template-columns: var(--tp-media-width) 1fr;
+    grid-template-rows: auto auto 1fr;
+  }
+
+  laceleaf-player .tp-media {
+    grid-row: 1 / span 3;
+    align-self: start;
+    line-height: 0;
+  }
+
+  laceleaf-player .tp-video {
+    width: 100%;
+    max-height: 100%;
+    display: block;
+  }
+
+  laceleaf-player audio.tp-video {
+    display: none;
+  }
+
+  laceleaf-player[audio] {
+    grid-template-columns: 1fr;
+  }
+
+  laceleaf-player[audio] .tp-media {
+    display: none;
+  }
+
+  /* `stacked`: video above the timeline at the element's width; an audio player is unchanged. */
+  laceleaf-player[stacked]:not([audio]) {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto auto auto 1fr;
+  }
+
+  laceleaf-player[stacked]:not([audio]) .tp-media {
+    grid-row: auto;
+  }
+
+  laceleaf-player[stacked]:not([audio]) .tp-video {
+    max-height: 60cqh;
+    object-fit: contain;
+  }
+
+  laceleaf-player .tp-bar {
+    display: flex;
+    align-items: center;
+  }
+
+  laceleaf-player .tp-bar button {
+    display: inline-flex;
+    align-items: center;
+    cursor: pointer;
+  }
+
+  laceleaf-player .tp-bar button svg {
+    width: 14px;
+    height: 14px;
+    pointer-events: none;
+  }
+
+  laceleaf-player .tp-extra {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+  }
+
+  laceleaf-player .tp-map {
+    position: relative;
+    height: var(--tp-map-height);
+    cursor: pointer;
+    overflow: hidden;
+  }
+
+  laceleaf-player .tp-mband {
+    position: absolute;
+    top: 2px;
+    bottom: 2px;
+    min-width: 1px;
+  }
+
+  laceleaf-player .tp-window {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    pointer-events: none;
+  }
+
+  laceleaf-player .tp-mhead {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 2px;
+    margin-left: -1px;
+    pointer-events: none;
+  }
+
+  laceleaf-player .tp-lane {
+    position: relative;
+    height: var(--tp-lane-height);
+    min-height: 40px;
+    overflow: hidden;
+    cursor: crosshair;
+    user-select: none;
+  }
+
+  laceleaf-player .tp-wave {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 14px;
+    bottom: 14px;
+    width: 100%;
+    height: max(16px, calc(100% - 28px));
+  }
+
+  laceleaf-player[data-has-rows] .tp-wave {
+    top: min(calc(16px + var(--tp-band-height)), calc(100% - 30px));
+    height: max(16px, calc(100% - 30px - var(--tp-band-height)));
+  }
+
+  laceleaf-player .tp-wave-status {
+    position: absolute;
+    left: 8px;
+    bottom: 18px;
+    pointer-events: none;
+  }
+
+  laceleaf-player .tp-ticks {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 14px;
+    pointer-events: none;
+  }
+
+  laceleaf-player .tp-tick {
+    position: absolute;
+    bottom: 0;
+  }
+
+  laceleaf-player .tp-bands {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 14px;
+    height: min(var(--tp-band-height), max(14px, calc(100% - 44px)));
+  }
+
+  laceleaf-player .tp-band {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    min-width: 2px;
+    box-sizing: border-box;
+    overflow: hidden;
+  }
+
+  laceleaf-player .tp-band.is-current {
+    z-index: 1;
+  }
+
+  laceleaf-player .tp-label {
+    display: block;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  laceleaf-player .tp-markers {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 0;
+    height: 14px;
+  }
+
+  laceleaf-player .tp-marker {
+    position: absolute;
+    top: 0;
+    width: 10px;
+    height: 12px;
+    margin-left: -5px;
+    clip-path: polygon(0 0, 100% 0, 50% 100%);
+    cursor: pointer;
+  }
+
+  laceleaf-player .tp-marker-label {
+    position: absolute;
+    left: 12px;
+    top: -1px;
+    white-space: nowrap;
+  }
+
+  laceleaf-player .tp-playhead {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 2px;
+    margin-left: -1px;
+    pointer-events: none;
+    z-index: 2;
+  }
+
+  laceleaf-player[compact] {
+    display: flex;
+    align-items: center;
+  }
+
+  laceleaf-player[compact] .tp-media,
+  laceleaf-player[compact] .tp-map,
+  laceleaf-player[compact] .tp-prev,
+  laceleaf-player[compact] .tp-next,
+  laceleaf-player[compact] .tp-loop,
+  laceleaf-player[compact] .tp-rate,
+  laceleaf-player[compact] .tp-ticks,
+  laceleaf-player[compact]:not([data-has-rows]) .tp-bands {
+    display: none;
+  }
+
+  laceleaf-player[compact] .tp-bar {
+    display: contents;
+  }
+
+  laceleaf-player[compact] .tp-play {
+    order: 1;
+    flex: none;
+  }
+
+  laceleaf-player[compact] .tp-lane {
+    order: 2;
+    flex: 1 1 auto;
+    min-width: 0;
+    height: var(--tp-compact-height);
+    min-height: 24px;
+  }
+
+  laceleaf-player[compact] .tp-time {
+    order: 3;
+    flex: none;
+  }
+
+  laceleaf-player[compact] .tp-extra {
+    order: 4;
+    margin-left: 0;
+    flex: none;
+  }
+
+  laceleaf-player[compact] .tp-wave {
+    top: 2px;
+    bottom: 2px;
+    height: max(12px, calc(100% - 4px));
+  }
+
+  laceleaf-player[compact][data-has-rows] .tp-wave {
+    top: min(calc(2px + var(--tp-band-height)), calc(100% - 16px));
+    height: max(12px, calc(100% - 4px - var(--tp-band-height)));
+  }
+
+  laceleaf-player[compact] .tp-wave-status {
+    bottom: 4px;
+  }
+
+  /* ---------- laceleaf-transcript ---------- */
+  /* The element is capped at its container's height and the list takes the rest, so the list scrolls itself. */
+  laceleaf-transcript {
+    display: flex;
+    flex-direction: column;
+    max-height: 100%;
+  }
+
+  laceleaf-transcript .laceleaf-transcript-segments {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+  }
+
+  laceleaf-transcript .laceleaf-segment {
+    display: flex;
+    align-items: baseline;
+  }
+
+  laceleaf-transcript .laceleaf-segment[role="button"] {
+    cursor: pointer;
+  }
+
+  laceleaf-transcript .laceleaf-segment-time,
+  laceleaf-transcript .laceleaf-segment-speaker {
+    flex-shrink: 0;
+  }
+
+  laceleaf-transcript .laceleaf-segment-text {
+    flex: 1;
+    unicode-bidi: plaintext;
+    text-align: start;
+  }
+
+  /* ---------- laceleaf-text-view ---------- */
+  laceleaf-text-view {
+    display: block;
+  }
+
+  laceleaf-text-view .laceleaf-text-body {
+    text-align: start;
+  }
+
+  laceleaf-text-view .cm-editor {
+    height: 100%;
+  }
+
+  laceleaf-text-view .cm-line {
+    unicode-bidi: plaintext;
+  }
+
+  laceleaf-text-view[dir="ltr"] .cm-line,
+  laceleaf-text-view[dir="rtl"] .cm-line {
+    unicode-bidi: isolate;
+  }
+
+  laceleaf-text-view .laceleaf-text-body[data-cut-before] .cm-content > .cm-line:first-child::before,
+  laceleaf-text-view .laceleaf-text-body[data-cut-after] .cm-content > .cm-line:last-child::after {
+    content: "\2026";
+  }
+
+  laceleaf-text-view mark.laceleaf-span {
+    cursor: pointer;
+  }
+
+  /* ---------- laceleaf-gallery ---------- */
+  laceleaf-gallery {
+    display: block;
+  }
+
+  laceleaf-gallery [hidden] {
+    display: none !important;
+  }
+
+  laceleaf-gallery .laceleaf-gallery-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+  }
+
+  laceleaf-gallery[data-layout="strip"] .laceleaf-gallery-list {
+    display: flex;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+  }
+
+  laceleaf-gallery .laceleaf-gallery-item {
+    display: flex;
+    flex-direction: column;
+    text-align: start;
+    cursor: pointer;
+    min-width: 0;
+  }
+
+  laceleaf-gallery[data-layout="strip"] button.laceleaf-gallery-item {
+    flex: 0 0 132px;
+  }
+
+  laceleaf-gallery[data-layout="strip"] .laceleaf-gallery-item:not(button) {
+    flex: 0 0 auto;
+  }
+
+  laceleaf-gallery[data-layout="strip"] .laceleaf-gallery-item[data-has-boxes] {
+    flex: 0 0 132px;
+    box-sizing: border-box;
+  }
+
+  laceleaf-gallery .laceleaf-gallery-frame {
+    position: relative;
+    display: block;
+    width: 100%;
+    aspect-ratio: 4 / 3;
+    overflow: hidden;
+  }
+
+  laceleaf-gallery .laceleaf-gallery-img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+  }
+
+  laceleaf-gallery .laceleaf-gallery-boxes {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+  }
+
+  laceleaf-gallery .laceleaf-gallery-box {
+    position: absolute;
+    box-sizing: border-box;
+    padding: 0;
+    margin: 0;
+    cursor: pointer;
+    pointer-events: auto;
+    overflow: visible;
+  }
+
+  laceleaf-gallery .laceleaf-gallery-box-label {
+    position: absolute;
+    left: 0;
+    top: 0;
+    max-width: 100%;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    pointer-events: none;
+  }
+
+  laceleaf-gallery .laceleaf-gallery-badge {
+    position: absolute;
+    right: 2px;
+    bottom: 2px;
+  }
+
+  laceleaf-gallery .laceleaf-gallery-label,
+  laceleaf-gallery .laceleaf-gallery-sublabel {
+    display: block;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* ---------- laceleaf-table ---------- */
+  laceleaf-table {
+    display: block;
+    overflow: auto;
+  }
+
+  /* data-show and filters set `hidden` on rows and cells; it wins over a page rule that sets display. */
+  laceleaf-table [hidden],
+  laceleaf-table[hidden] {
+    display: none !important;
+  }
+
+  laceleaf-table .tt-mount {
+    width: 100%;
+  }
+
+  laceleaf-table .tt-row {
+    cursor: default;
+  }
+
+  laceleaf-table .cell-clamp {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 3;
+    overflow: hidden;
+    white-space: normal;
+    overflow-wrap: break-word;
+  }
+
+  laceleaf-table.tt-preview .cell-clamp {
+    -webkit-line-clamp: 1;
+  }
+
+  laceleaf-table .tt-head-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    max-width: 100%;
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  laceleaf-table .tt-head-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  laceleaf-table .tabulator .tabulator-header .tabulator-col .tabulator-col-content .tabulator-col-title {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  laceleaf-table .tabulator .tabulator-header .tabulator-col .tabulator-col-content .tabulator-header-popup-button {
+    order: 2;
+    flex: none;
+    margin-left: auto;
+    padding: 0 2px;
+  }
+
+  laceleaf-table .tabulator .tabulator-header .tabulator-col.num .tabulator-col-content .tabulator-col-title {
+    justify-content: flex-end;
+  }
+
+  laceleaf-table .tabulator .tabulator-header .tabulator-col[aria-sort="none"] .tabulator-col-sorter {
+    display: none;
+  }
+
+  laceleaf-table .tabulator .tabulator-header .tabulator-col.tabulator-sortable[aria-sort="none"] .tabulator-col-title {
+    padding-right: 0;
+  }
+
+  laceleaf-table .tabulator .tabulator-header .tabulator-col.tabulator-sortable[aria-sort="ascending"] .tabulator-col-title,
+  laceleaf-table .tabulator .tabulator-header .tabulator-col.tabulator-sortable[aria-sort="descending"] .tabulator-col-title {
+    padding-right: 16px;
+  }
+
+  laceleaf-table:not([data-fixed-height]) .tabulator .tabulator-tableholder {
+    height: auto !important;
+  }
+
+  laceleaf-table .tabulator .tabulator-tableholder .tabulator-placeholder {
+    justify-content: flex-start;
+  }
+
+  laceleaf-table .tabulator .tabulator-tableholder .tabulator-placeholder .tabulator-placeholder-contents {
+    position: sticky;
+    left: 0;
+    margin-left: 0 !important;
+    box-sizing: border-box;
+    max-width: 100%;
+    padding: 8px 10px;
+  }
+
+  laceleaf-table .tabulator[tabulator-layout="fitColumns"] .tabulator-row .tabulator-cell {
+    white-space: normal;
+  }
+
+  laceleaf-table .tt-part-cell + .tt-part-cell {
+    margin-left: 8px;
+  }
+
+  laceleaf-table .tabulator-group .tabulator-arrow {
+    display: none;
+  }
+
+  laceleaf-table .tabulator-cell.num,
+  laceleaf-table .tabulator-col.num {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* ---------- laceleaf-filter ---------- */
+  laceleaf-filter {
+    display: inline-block;
+  }
+
+  laceleaf-filter .tf-button,
+  laceleaf-filter .tf-select {
+    cursor: pointer;
+  }
+
+  /* ---------- laceleaf-entry ---------- */
+  laceleaf-entry {
+    display: inline-flex;
+    align-items: baseline;
+    position: relative;
+  }
+
+  laceleaf-entry .te-input {
+    flex: 1;
+    min-width: 0;
+  }
+
+  laceleaf-entry .te-hint {
+    white-space: nowrap;
+  }
+
+  laceleaf-entry .te-hint:not(:empty)::before {
+    content: "Tab \2192  ";
+  }
+
+  /* ---------- laceleaf-citation ---------- */
+  laceleaf-citation {
+    display: block;
+  }
+
+  laceleaf-citation .tc-head {
+    display: flex;
+    align-items: baseline;
+  }
+
+  laceleaf-citation .tc-open,
+  laceleaf-citation .tc-play {
+    cursor: pointer;
+  }
+
+  laceleaf-citation .tc-status {
+    margin-left: auto;
+    white-space: nowrap;
+  }
+
+  laceleaf-citation .tc-body {
+    display: flex;
+    align-items: flex-start;
+  }
+
+  laceleaf-citation .tc-page,
+  laceleaf-citation .tc-noimage {
+    flex: none;
+    width: var(--tc-page-width);
+  }
+
+  laceleaf-citation .tc-quote,
+  laceleaf-citation .tc-text {
+    min-width: 0;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+  }
+
+  /* ---------- laceleaf-inspector ---------- */
+  laceleaf-inspector {
+    display: block;
+  }
+
+  laceleaf-inspector .ti-table {
+    width: 100%;
+    border-collapse: collapse;
+  }
+
+  laceleaf-inspector th {
+    text-align: left;
+    white-space: nowrap;
+  }
+
+  laceleaf-inspector td {
+    vertical-align: top;
+  }
+
+  laceleaf-inspector tr.ti-field {
+    cursor: default;
+  }
+
+  laceleaf-inspector .ti-name {
+    white-space: nowrap;
+  }
+
+  laceleaf-inspector .ti-cell {
+    width: 100%;
+  }
+
+  laceleaf-inspector .ti-value:not([type="checkbox"]) {
+    box-sizing: border-box;
+    width: 100%;
+    resize: vertical;
+  }
+
+  laceleaf-inspector input[type="checkbox"].ti-value {
+    width: auto;
+    cursor: pointer;
+  }
+
+  laceleaf-inspector .ti-sources {
+    white-space: nowrap;
+    text-align: right;
+  }
+
+  laceleaf-inspector .ti-check {
+    display: inline-flex;
+    align-items: center;
+    cursor: pointer;
+  }
+
+  laceleaf-inspector .ti-check:has(:disabled) {
+    cursor: default;
+  }
+
+  /* layout="stack": each field is a block of name, box, then sources; the table header is dropped. */
+  laceleaf-inspector[layout="stack"] .ti-table,
+  laceleaf-inspector[layout="stack"] tbody,
+  laceleaf-inspector[layout="stack"] tr.ti-field,
+  laceleaf-inspector[layout="stack"] td {
+    display: block;
+  }
+
+  laceleaf-inspector[layout="stack"] thead,
+  laceleaf-inspector[layout="stack"] tr.ti-field[data-uncited] .ti-sources,
+  laceleaf-inspector[layout="stack"] .ti-evidence[data-empty] {
+    display: none;
+  }
+
+  laceleaf-inspector[layout="stack"] .ti-name {
+    white-space: normal;
+  }
+
+  laceleaf-inspector[layout="stack"] .ti-cell {
+    width: auto;
+  }
+
+  laceleaf-inspector[layout="stack"] .ti-sources {
+    text-align: left;
+  }
+  /* === laceleaf-base:end === */
+}

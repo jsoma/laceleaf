@@ -1,0 +1,116 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "laceleaf"
+version = "0.0.1a0"
+description = "Source-backed buckets for investigative reporting: Parquet parts, DuckDB views, and verifiable citations"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "charset-normalizer>=3.4",
+    "duckdb>=2.0.1",
+    "filelock>=3.12",
+    "numpy>=2.0",
+    "pillow>=10.0",
+    "pyarrow>=26.0.1",
+    "pydantic>=2.11",
+    "pypdfium2>=4.30",
+    "tantivy>=0.27",
+]
+
+[project.optional-dependencies]
+geocode = ["geopy==2.5.0"]
+s3 = ["boto3>=1.35"]
+media = [
+    "av>=14,<19",  # faster-whisper 1.2 uses av.open(metadata_errors=...).
+]
+audio = [
+    "av>=14,<19",  # faster-whisper 1.2 uses av.open(metadata_errors=...).
+    "faster-whisper>=1.1",
+]
+ocr = [
+    "onnxruntime>=1.17",
+    "rapid-orientation>=0.0.11; python_version < '3.13'",
+    "rapidocr>=2.0",
+]
+llm = [
+    "jinja2>=3.1",
+    "litellm>=1.108.9",
+]
+html = ["selectolax>=0.3.28"]
+e5 = [
+    "huggingface-hub>=0.20",
+    "onnxruntime>=1.17",
+    "tokenizers>=0.15",
+]
+ann = ["usearch>=2.12"]
+all = [
+    "geopy==2.5.0",
+    "av>=14,<19",  # faster-whisper 1.2 uses av.open(metadata_errors=...).
+    "boto3>=1.35",
+    "faster-whisper>=1.1",
+    "huggingface-hub>=0.20",
+    "jinja2>=3.1",
+    "litellm>=1.108.9",
+    "onnxruntime>=1.17",
+    "rapid-orientation>=0.0.11; python_version < '3.13'",
+    "rapidocr>=2.0",
+    "selectolax>=0.3.28",
+    "tokenizers>=0.15",
+    "usearch>=2.12",
+]
+
+[dependency-groups]
+dev = [
+    "mypy>=1.15",
+    "pytest>=9.0",
+    "pytest-xdist>=3.8",
+    "ruff>=0.9",
+]
+
+[project.urls]
+Homepage = "https://github.com/jsoma/laceleaf"
+Repository = "https://github.com/jsoma/laceleaf"
+
+[project.scripts]
+laceleaf = "laceleaf.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+laceleaf = ["py.typed", "AGENTS.md", "llms.txt", "ui/ELEMENTS.md", "ui/assets/*", "pdfs/data/*"]
+
+[tool.pytest.ini_options]
+markers = [
+    "slow: scale, performance and example-script tests over about 5 s; skip with -m \"not slow\"",
+]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unused_configs = true
+
+[[tool.mypy.overrides]]
+module = ["duckdb", "duckdb.*", "pyarrow", "pyarrow.*", "numpy", "numpy.*", "pypdfium2", "pypdfium2.*", "rapidocr", "rapid_orientation", "onnxruntime", "faster_whisper", "PIL", "PIL.*", "selectolax", "selectolax.*", "tantivy", "tantivy.*"]
+ignore_missing_imports = true
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "C90", "PLR"]
+# Laceleaf's public API deliberately uses wide keyword-only option lists (run, search, cite, define).
+ignore = ["E501", "PLR2004", "PLR0913"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 12
+
+[tool.ruff.lint.pylint]
+max-branches = 12
+max-statements = 50
+max-args = 8
+max-returns = 6

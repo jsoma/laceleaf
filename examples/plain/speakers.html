@@ -1,0 +1,482 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Name speakers</title>
+<link rel="stylesheet" href="/laceleaf/ui/laceleaf-ui.css">
+<link rel="stylesheet" href="speakers.css">
+</head>
+<body>
+<header class="top">
+  <h1>Name speakers</h1>
+  <span id="rec-title"></span>
+  <span id="status" role="status" aria-live="polite"></span>
+</header>
+
+<main class="layout">
+  <aside class="side">
+    <section>
+      <h2>Recordings</h2>
+      <laceleaf-table id="recordings" key="file" selectable row-attrs="orphans">
+        <template data-part="head"><tr><th>Recording</th><th class="num">Sections</th><th class="num" title="Sections with no name yet (a section marked unknown counts as decided)">To name</th><th class="num" title="Orphaned: names and marks whose section or voice no longer exists in this recording, for example after diarization was run again">Orphaned</th></tr></template>
+        <template><tr><td data-text="file"></td><td class="num" data-text="sections"></td><td class="num" data-text="to_name"></td>
+          <td class="num"><span class="badge" data-show="orphans" data-text="orphans" title="Names and marks whose section or voice no longer exists in this recording"></span></td></tr></template>
+      </laceleaf-table>
+      <button type="button" id="clear-recording" title="Remove every name and mark in this recording">Clear recording…</button>
+    </section>
+    <section>
+      <h2>People</h2>
+      <div class="tools">
+        <button type="button" id="show-all" title="Show every voice (Escape on an empty box)">Show all</button>
+        <button type="button" id="needs-look" aria-pressed="false" title="Only voices with a warning">Needs a look</button>
+      </div>
+      <laceleaf-table id="people" key="key" row-attrs="state warn voices">
+        <template data-part="head"><tr><th title="Show on the timeline"></th><th>Person</th><th>Guess</th><th class="num">Sections</th><th class="num">Open</th></tr></template>
+        <template><tr>
+          <td><input type="checkbox" class="show-check" data-checked="shown" data-action="show" aria-label="Show on the timeline"></td>
+          <td class="who"><span class="label" data-text="label"></span> <span class="warning" data-text="warning"></span></td>
+          <td class="guess" data-text="guessText"></td>
+          <td class="num" data-text="sections"></td>
+          <td class="num" data-text="open"></td>
+        </tr></template>
+      </laceleaf-table>
+    </section>
+  </aside>
+
+  <section class="work">
+    <laceleaf-player id="player" keys label-key="label" title-key="text" band-attrs="state warn marks"></laceleaf-player>
+    <div class="panel">
+      <div class="now">
+        <span id="section-span" class="span"></span>
+        <span id="section-voice" class="voice"></span>
+        <strong id="section-speaker"></strong>
+        <span id="section-marks" class="marks-now"></span>
+      </div>
+      <div id="guess-line" class="guess-line"></div>
+      <div id="quote" class="quote"></div>
+      <div id="transcript" class="transcript"></div>
+      <label class="namebox">Who is speaking?
+        <laceleaf-entry id="name" sticky label="Who is speaking" placeholder="Name · Enter: voice · Shift+Enter: section · ?: unknown"></laceleaf-entry>
+      </label>
+      <div class="marks">
+        <span>Mark this section:</span>
+        <button type="button" class="mark-btn" data-mark="two_speakers" aria-pressed="false">Two speakers</button>
+        <button type="button" class="mark-btn" data-mark="talking_over" aria-pressed="false">Talking over</button>
+        <button type="button" class="mark-btn" data-mark="bad_cut" aria-pressed="false">Cut in wrong place</button>
+        <button type="button" class="mark-btn" data-mark="ignore" aria-pressed="false">Ignore</button>
+      </div>
+      <div class="notes">
+        <laceleaf-entry id="note" label="Note at the playhead" placeholder="Note at the playhead (Alt+N), Enter adds it"></laceleaf-entry>
+        <span id="note-count"></span>
+        <laceleaf-filter for="list" key="decision" empty title="List only sections with no name that are not marked unknown">Unlabelled only</laceleaf-filter>
+      </div>
+      <laceleaf-table id="list" key="id" height="100%" row-attrs="state marks">
+        <template data-part="head"><tr><th class="time">Time</th><th>Speaker</th><th>Words</th><th>Marks</th></tr></template>
+        <template><tr><td class="time" data-text="span"></td><td class="who" data-text="label"></td><td class="words" data-text="text"></td><td class="mark-words" data-text="markWords"></td></tr></template>
+        <template data-part="empty"><tr><td colspan="4">No sections shown.</td></tr></template>
+      </laceleaf-table>
+      <p class="keys">
+        <kbd>Enter</kbd> name the voice (empty: accept the guess) · <kbd>Shift+Enter</kbd> this section only ·
+        <kbd>?</kbd> unknown · <kbd>Tab</kbd> take the suggestion · <kbd>Delete</kbd> remove this section's name ·
+        <kbd>Space</kbd> play/pause · <kbd>←</kbd><kbd>→</kbd> sections · <kbd>Alt+L</kbd> loop ·
+        <kbd>Esc</kbd> clear / show all
+      </p>
+    </div>
+  </section>
+</main>
+
+<script type="module">
+import { fmtSpan } from "/laceleaf/ui/index.js"; // laceleaf.ui's elements (<laceleaf-player>, <laceleaf-table>, <laceleaf-entry>, <laceleaf-filter>); the one place its URL appears
+
+// ---- page settings (defaults chosen for this page, not validated) ----
+const TWO_PEOPLE_ABOVE = 0.30; // a guess is held back above this two-people score unless confidence is high
+const MARK_WORDS = { two_speakers: "two speakers", talking_over: "talking over", bad_cut: "cut in wrong place", ignore: "ignore" };
+
+const $ = (id) => document.getElementById(id);
+const list = $("list"), player = $("player"), nameBox = $("name"), noteBox = $("note"), people = $("people"), recordings = $("recordings");
+const say = (text) => { $("status").textContent = text; };
+
+// ---- the server: GET /api/<query>?file=..., POST /api/<action> ----
+async function answer(r) {
+  const body = await r.json();
+  if (!r.ok) throw new Error(body.error);
+  return body;
+}
+const get = async (query, params = {}) => answer(await fetch(`/api/${query}?${new URLSearchParams(params)}`));
+
+// Saves go one at a time, in order, each followed by a reload. A body given as a function is built when its turn
+// comes, so it reads the rows the previous save left.
+let saving = Promise.resolve();
+function save(action, body) {
+  saving = saving.then(async () => {
+    const reply = await answer(await fetch(`/api/${action}`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(typeof body === "function" ? body() : body),
+    }));
+    await load();
+    return reply;
+  }).catch((e) => { say(`Not saved: ${e.message}`); return null; });
+  return saving;
+}
+const reload = () => load().catch((e) => say(`Not loaded: ${e.message}`));
+window.addEventListener("focus", reload);
+
+let file = null;        // the open recording
+let lock = null;        // section id the name box acts on while text is typed
+let only = null;        // Set of voices picked by a person click or "Needs a look"; null = everyone
+const hidden = new Set(); // voices unticked in the people list
+let personByVoice = new Map(), personRows = [], decidedVoices = [], ownDecisions = new Map(), quotes = new Map(), transcript = new Map();
+let noteTime = null;
+
+// ---- reading: every save ends here, and only the newest answer is drawn ----
+let loads = 0;
+async function load() {
+  if (!file) return;
+  const f = file, mine = ++loads;
+  const isLatest = () => mine === loads && f === file;
+  // The timeline first: it is all a redraw needs. The rest feeds the next save and Tab completion.
+  const rows = await get("timeline", { file: f });
+  if (!isLatest()) return;
+  draw(rows);
+  const [decided, own, names, notes, recs] = await Promise.all([
+    get("voice_names", { file: f }), get("section_names", { file: f }), get("names"),
+    get("notes", { file: f }), get("recordings"),
+  ]);
+  if (!isLatest()) return;
+  recordings.rows = recs;
+  decidedVoices = decided;
+  ownDecisions = new Map(own.map((d) => [d.section_id, d.name])); // section id -> its own name (null: a mark only)
+  nameBox.suggestions = names.map((n) => n.name);
+  player.markers = notes.map((n) => ({ t: n.t, label: n.text, id: n.note_id }));
+  $("note-count").textContent = notes.length ? `${notes.length} note${notes.length === 1 ? "" : "s"}` : "";
+}
+
+const heldBack = (p) => Boolean(p && p.guess && ((p.two_people_score > TWO_PEOPLE_ABOVE && p.confidence !== "high") || p.confidence === "low"));
+const stateOf = (name, voice) => (name == null ? (voice == null ? "untagged" : "open") : name === "" ? "unknown" : "named");
+const visible = (voice) => (only == null || only.has(voice)) && !hidden.has(voice);
+
+// Voices, as the people list shows them, from the timeline rows: a voice's name is the one most of its
+// sections carry from voice rows (ties go to the first in time).
+function voicesOf(sections) {
+  const out = new Map();
+  for (const s of sections) {
+    if (s.voice == null) continue;
+    if (!out.has(s.voice)) out.set(s.voice, { voice: s.voice, guess: s.guess, confidence: s.confidence,
+      two_people_score: s.two_people_score, section_ids: [], names: new Map() });
+    const p = out.get(s.voice);
+    p.section_ids.push(s.section_id);
+    const k = s.voice_name ?? "\u0000none";
+    p.names.set(k, (p.names.get(k) || 0) + 1);
+  }
+  for (const p of out.values()) {
+    const [top] = [...p.names.entries()].sort((a, b) => b[1] - a[1]);
+    p.name = top[0] === "\u0000none" ? null : top[0];
+    delete p.names;
+  }
+  return new Map([...out.entries()].sort((a, b) => a[0].localeCompare(b[0], undefined, { numeric: true })));
+}
+
+function draw(sections) {
+  personByVoice = voicesOf(sections);
+  const rows = sections.map((s) => {
+    const p = personByVoice.get(s.voice);
+    const state = stateOf(s.name, s.voice);
+    const held = heldBack(p);
+    const open = p && p.name == null;
+    const guess = open && p.guess && !held ? p.guess : null;
+    return {
+      id: s.section_id, t0: s.t0, t1: s.t1, voice: s.voice, state, name: state === "named" ? s.name : "",
+      decision: state === "named" ? s.name : state === "unknown" ? "?" : null, // null: no label yet
+      label: state === "named" ? s.name : state === "unknown" ? "unknown" : guess ? `${guess}?` : "",
+      guess, guessHeld: open && held ? p.guess : null, twoPeople: Boolean(p && p.two_people_score > TWO_PEOPLE_ABOVE),
+      warn: Boolean(p && (p.two_people_score > TWO_PEOPLE_ABOVE || held)), marks: s.flag ? [s.flag] : [],
+      text: transcript.get(s.section_id) || "", hidden: !visible(s.voice),
+      span: fmtSpan(s.t0, s.t1), markWords: s.flag ? MARK_WORDS[s.flag] || s.flag : "",
+    };
+  });
+  player.rows = rows;
+  document.body.dataset.file = file; // set once the recording's rows are drawn
+  $("rec-title").textContent = file;
+  drawPeople(rows);
+  drawPanel();
+  // The section list is long; it is drawn after the timeline has painted.
+  requestAnimationFrame(() => setTimeout(() => {
+    if (player.rows !== rows) return;
+    list.rows = rows.filter((r) => !r.hidden);
+    list.current = target()?.id ?? null;
+  }, 0));
+  document.body.toggleAttribute("data-ready", true);
+}
+
+// One row per person: voices with the same name are one person.
+function drawPeople(rows) {
+  const byKey = new Map();
+  for (const p of personByVoice.values()) {
+    const key = p.name ? `name:${p.name}` : `voice:${p.voice}`;
+    if (!byKey.has(key)) byKey.set(key, { key, voices: [], people: [] });
+    byKey.get(key).voices.push(p.voice);
+    byKey.get(key).people.push(p);
+  }
+  personRows = [...byKey.values()].map(({ key, voices, people: ps }) => {
+    const p = ps[0];
+    const held = heldBack(p);
+    const mine = rows.filter((r) => voices.includes(r.voice));
+    const two = ps.some((x) => x.two_people_score > TWO_PEOPLE_ABOVE);
+    const warnings = [two ? `may be 2 people (${Math.max(...ps.map((x) => x.two_people_score))})` : "",
+      p.name == null && held ? "guess held back" : "", p.confidence === "low" ? "low confidence" : ""].filter(Boolean);
+    return {
+      key, voices, name: p.name, state: stateOf(p.name, p.voice),
+      label: p.name ? p.name : p.name === "" ? "unknown" : `${voices.join(", ")}`,
+      guessText: p.guess ? `${p.guess} (${p.confidence})` : "", warning: warnings.join(", "), warn: warnings.length > 0,
+      sections: mine.length, open: mine.filter((r) => r.state === "open").length, shown: voices.some(visible),
+    };
+  });
+  const picked = only;
+  people.filter = picked ? (row) => row.voices.some((v) => picked.has(v)) : null;
+  people.rows = personRows;
+  const shownVoices = only == null && !hidden.size ? null : [...personByVoice.keys()].filter(visible);
+  if (shownVoices) document.body.dataset.shown = shownVoices.join(" ");
+  else delete document.body.dataset.shown;
+  $("needs-look").setAttribute("aria-pressed", String(document.body.hasAttribute("data-needs-look")));
+}
+
+// The section the name box acts on: the locked one, else the one under the playhead, else (before or between
+// sections) the next one ahead. Past the last section there is none.
+const ahead = () => player.rows.filter((r) => !r.hidden && r.t0 > player.time).sort((a, b) => a.t0 - b.t0)[0] || null;
+const target = () => player.rows.find((r) => r.id === (lock ?? player.current)) || (lock == null ? ahead() : null);
+
+function drawPanel() {
+  const r = target();
+  document.body.dataset.target = r ? r.id : "";
+  if (list.current !== (r ? r.id : null)) list.current = r ? r.id : null;
+  $("section-span").textContent = r ? fmtSpan(r.t0, r.t1) : "";
+  $("section-voice").textContent = r ? r.voice ?? "no voice" : "No section under the playhead";
+  $("section-speaker").textContent = r ? r.label : "";
+  $("section-speaker").dataset.state = r ? r.state : "";
+  $("section-marks").textContent = r && r.marks.length ? r.marks.map((m) => MARK_WORDS[m] || m).join(", ") : "";
+  const p = r && personByVoice.get(r.voice);
+  $("guess-line").textContent = !r || !p || !p.guess || p.name != null ? ""
+    : r.guess ? `Guess: ${p.guess} (${p.confidence}). Enter on an empty box accepts it.`
+    : `Guess held back: ${p.guess} (${p.confidence}${p.two_people_score > TWO_PEOPLE_ABOVE ? ", may be 2 people" : ""})`;
+  $("quote").textContent = r && quotes.get(r.voice) ? `“${quotes.get(r.voice)}”` : "";
+  $("transcript").textContent = r ? r.text : "";
+  for (const b of document.querySelectorAll(".mark-btn")) b.setAttribute("aria-pressed", String(Boolean(r && r.marks.includes(b.dataset.mark))));
+}
+
+// ---- recordings and people ----
+async function openRecording(f) {
+  file = f;
+  lock = null;
+  only = null;
+  hidden.clear();
+  document.body.removeAttribute("data-needs-look");
+  nameBox.value = "";
+  recordings.select([f]);
+  player.rows = [];
+  player.markers = [];
+  const ref = encodeURIComponent(recordings.rowByKey(f).unit_ref);
+  player.setAttribute("peaks-src", `/laceleaf/peaks/${ref}`);
+  player.src = `/laceleaf/file/${ref}`;
+  const [g, t] = await Promise.all([get("guesses", { file: f }), get("transcript", { file: f }).catch(() => [])]);
+  if (f !== file) return;
+  quotes = new Map(g.filter((x) => x.quote).map((x) => [x.voice, x.quote]));
+  transcript = new Map(t.map((x) => [x.section_id, x.text]));
+  await reload();
+}
+
+function showAll() {
+  only = null;
+  hidden.clear();
+  document.body.removeAttribute("data-needs-look");
+  reload();
+}
+
+function isolate(voices) {
+  only = new Set(voices);
+  hidden.clear();
+  document.body.removeAttribute("data-needs-look");
+  lock = null;
+  for (const r of player.rows) r.hidden = !visible(r.voice);
+  player.rows = player.rows; // redraw now with the new filter; the reload below brings fresh data
+  const mine = player.rows.filter((r) => voices.includes(r.voice));
+  const first = mine.find((r) => r.state === "open") || mine[0];
+  if (first) { player.seek(first.t0, "person"); player.play(); }
+  reload();
+}
+
+recordings.addEventListener("select", (e) => { if (e.detail.keys[0] && e.detail.keys[0] !== file) openRecording(e.detail.keys[0]); });
+list.addEventListener("row-click", (e) => { if (e.detail.row) player.seek(e.detail.row.t0, "click"); });
+people.addEventListener("row-click", (e) => { if (e.detail.row) isolate(e.detail.row.voices); });
+people.addEventListener("row-action", (e) => {
+  if (e.detail.action !== "show") return;
+  for (const v of e.detail.row.voices) e.detail.checked ? hidden.delete(v) : hidden.add(v);
+  if (e.detail.checked && only) for (const v of e.detail.row.voices) only.add(v);
+  reload();
+});
+$("show-all").addEventListener("click", showAll);
+$("needs-look").addEventListener("click", () => {
+  if (document.body.hasAttribute("data-needs-look")) return showAll();
+  only = new Set(personRows.filter((p) => p.warn).flatMap((p) => p.voices));
+  hidden.clear();
+  document.body.toggleAttribute("data-needs-look", true);
+  reload();
+});
+
+// ---- naming ----
+player.addEventListener("range-change", (e) => {
+  if (["click", "step", "map"].includes(e.detail.cause)) lock = null;
+  drawPanel();
+});
+nameBox.addEventListener("input", () => {
+  if (nameBox.value !== "" && lock == null) lock = target()?.id ?? null;
+  drawPanel();
+});
+nameBox.addEventListener("entry-escape", (e) => {
+  lock = null;
+  if (e.detail.text === "") showAll();
+  drawPanel();
+});
+
+// After a save: the next undecided shown section after this one (wrapping), and play it.
+function moveOn(from, decided) {
+  const list = player.rows.filter((r) => !r.hidden).sort((a, b) => a.t0 - b.t0);
+  const open = list.filter((r) => r.state === "open" && !decided.has(r.id));
+  const next = open.find((r) => r.t0 > from.t0) || open[0];
+  if (!next) { say("Every shown section has a decision."); return; }
+  player.seek(next.t0, "save");
+  player.play();
+}
+
+function nameVoice(row, name) {
+  const p = personByVoice.get(row.voice);
+  // A person is every voice with the same name: renaming one renames them all.
+  const voices = p && p.name ? [...personByVoice.values()].filter((q) => q.name === p.name).map((q) => q.voice) : [row.voice];
+  const ids = new Set(voices.flatMap((v) => personByVoice.get(v)?.section_ids || []));
+  const f = file;
+  const saved = save("name-voices", () => {
+    const rowsOut = voices.map((v) => ({ voice: v, name, sections: personByVoice.get(v)?.section_ids || [] }));
+    const voiceOf = new Map(player.rows.map((r) => [r.id, r.voice]));
+    // Other voice rows after this write. Sections now named with this voice leave their lists (rows left from
+    // an earlier run). A row of a voice being named is replaced; the sections it listed that a rerun moved to
+    // another voice keep its name. When they make up that voice whole (with what its row already lists under the
+    // same name), they go into its row; otherwise each keeps the name as its own, unless it has one. A row left
+    // with no sections is deleted.
+    const rest = new Map(), changed = new Set(), moved = new Map(); // moved: voice \0 name -> sections
+    for (const d of decidedVoices) {
+      const left = (d.sections || []).filter((s) => !ids.has(s));
+      if (voices.includes(d.voice)) {
+        for (const s of left.filter((x) => voiceOf.has(x))) {
+          const k = `${voiceOf.get(s) ?? ""}\u0000${d.name}`;
+          moved.set(k, [...(moved.get(k) || []), s]);
+        }
+      } else {
+        rest.set(d.voice, { name: d.name, sections: left });
+        if (left.length !== (d.sections || []).length) changed.add(d.voice);
+      }
+    }
+    const kept = [];
+    for (const [k, secs] of moved) {
+      const n = k.slice(k.indexOf("\u0000") + 1), c = voiceOf.get(secs[0]);
+      const r = c != null ? rest.get(c) : null;
+      const listed = r && r.name === n ? r.sections : [];
+      const cover = new Set([...secs, ...listed]);
+      if (c != null && (!r || !r.sections.length || r.name === n) && player.rows.every((x) => x.voice !== c || cover.has(x.id))) {
+        rest.set(c, { name: n, sections: [...listed, ...secs] });
+        changed.add(c);
+      } else kept.push(...secs.filter((s) => ownDecisions.get(s) == null).map((s) => ({ section_id: s, name: n })));
+    }
+    const keep = [...changed].filter((v) => rest.get(v).sections.length);
+    const gone = [...changed].filter((v) => !rest.get(v).sections.length);
+    // The whole voice gets the name: names given to single sections of it give way (their marks stay).
+    const own = [...ids].filter((id) => ownDecisions.has(id)).map((id) => ({ section_id: id, name: null }));
+    return { file: f, set: [...rowsOut, ...keep.map((voice) => ({ voice, ...rest.get(voice) }))], delete: gone,
+      sections: [...own, ...kept] };
+  });
+  // Move on in the same task as queuing the save, so a key typed next already acts on the next section.
+  moveOn(row, ids);
+  return saved;
+}
+
+function nameSection(row, name) {
+  const saved = save("section", { file, section_id: row.id, name });
+  moveOn(row, new Set([row.id]));
+  return saved;
+}
+
+nameBox.addEventListener("entry-submit", (e) => {
+  const row = target();
+  lock = null;
+  if (!row) { say("No section under the playhead: step to one first."); return drawPanel(); }
+  const text = e.detail.text.trim();
+  if (text === "") {
+    if (e.detail.shift) { say("Type a name first: Shift+Enter names only this section."); return drawPanel(); }
+    if (!row.guess) {
+      say(row.guessHeld ? `Nothing to accept: the guess ${row.guessHeld} is held back.` : "Nothing to accept: no guess is shown for this voice.");
+      return drawPanel();
+    }
+    say(`Accepted the guess ${row.guess}.`);
+    return nameVoice(row, row.guess);
+  }
+  const name = text === "?" ? "" : text; // "?" means unknown; no name "?" is stored
+  say("");
+  if (e.detail.shift || row.voice == null) nameSection(row, name);
+  else nameVoice(row, name);
+});
+
+nameBox.addEventListener("entry-delete", () => {
+  const row = target();
+  if (!row) return;
+  if (!ownDecisions.has(row.id)) {
+    // Nothing of its own to remove: the section shows what its voice was named.
+    return say(row.state === "open" ? "This section has no name to remove."
+      : `This section takes its voice's name (${row.label}). Shift+Enter gives it its own; ? marks it unknown.`);
+  }
+  save("section", { file, section_id: row.id, name: null });
+  say(`Removed the name of ${fmtSpan(row.t0, row.t1)}.`);
+});
+
+for (const b of document.querySelectorAll(".mark-btn")) {
+  b.addEventListener("click", () => {
+    const row = target();
+    if (!row) return say("No section under the playhead.");
+    const on = !row.marks.includes(b.dataset.mark);
+    save("section", { file, section_id: row.id, flag: on ? b.dataset.mark : null });
+  });
+}
+
+$("clear-recording").addEventListener("click", async () => {
+  if (!file || !confirm(`Clear every name and mark in ${file}?`)) return;
+  const f = file;
+  const reply = await save("clear", { file: f });
+  if (reply) say(`Cleared ${f}: ${reply.removed} decisions removed.`);
+});
+
+// ---- notes ----
+noteBox.addEventListener("focusin", () => { noteTime = player.time; });
+noteBox.addEventListener("entry-submit", async (e) => {
+  const text = e.detail.text.trim();
+  const t = noteTime ?? player.time;
+  nameBox.focus();
+  if (!text || !file) return;
+  if (await save("note", { file, t, text })) say(`Note added at ${fmtSpan(t, t).split(" ")[0]}.`);
+});
+noteBox.addEventListener("entry-escape", () => nameBox.focus());
+
+// ---- global keys ----
+document.addEventListener("keydown", (e) => {
+  if (e.altKey && e.code === "KeyN") {
+    e.preventDefault();
+    noteBox.focus();
+  }
+});
+
+// ---- start ----
+const recs = await get("recordings");
+recordings.rows = recs;
+if (recs.length) await openRecording(recs[0].file);
+else say("No recordings with sections in this bucket.");
+nameBox.focus();
+</script>
+</body>
+</html>

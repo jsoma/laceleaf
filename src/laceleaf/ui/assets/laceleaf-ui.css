@@ -1,0 +1,1605 @@
+@layer tabulator, laceleaf;
+
+@layer laceleaf {
+  /* Theme tokens. Set any of these on :root to restyle Laceleaf components, or on one element to restyle that one.
+     For a custom design or Tailwind page without Laceleaf's default visual chrome, load laceleaf-base.css instead. */
+  :where(:root) {
+    --laceleaf-font: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    --laceleaf-font-mono: ui-monospace, monospace;
+    --laceleaf-bg: #fff;
+    --laceleaf-bg-muted: #f1f5f9;
+    --laceleaf-bg-selected: #eff6ff;
+    --laceleaf-text: #0f172a;
+    --laceleaf-text-muted: #475569;
+    --laceleaf-border: #cbd5e1;
+    --laceleaf-accent: #2563eb;
+    --laceleaf-focus: var(--laceleaf-accent);
+    --laceleaf-highlight: #f59e0b;
+    --laceleaf-highlight-bg: initial;
+    --laceleaf-highlight-active: var(--laceleaf-accent);
+    --laceleaf-highlight-active-bg: initial;
+    --laceleaf-radius: 0px;
+    --laceleaf-warn-text: #9a3412;
+    --laceleaf-warn-bg: #fff7ed;
+    --laceleaf-warn-border: #fdba74;
+    --laceleaf-bad-text: #991b1b;
+    --laceleaf-band: #c9d1da;
+    --laceleaf-band-fg: #1d232a;
+    --laceleaf-band-current: #1d232a;
+    --laceleaf-wave: #a9b4c0;
+    --laceleaf-playhead: #d1242f;
+    --laceleaf-marker: #bf8700;
+    --tp-media-width: 240px;
+    --tp-map-height: 12px;
+    --tp-lane-height: 92px;
+    --tp-compact-height: 36px;
+    --tp-band-height: 30px;
+    --tc-page-width: 240px;
+  }
+
+  /* === laceleaf-base:start === */
+  /* ---------- laceleaf-page-viewer ---------- */
+  laceleaf-page-viewer {
+    display: block;
+    position: relative;
+  }
+
+  laceleaf-page-viewer .laceleaf-page-frame {
+    position: relative;
+    width: 100%;
+  }
+
+  laceleaf-page-viewer .laceleaf-page-image {
+    display: block;
+    width: 100%;
+    height: auto;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-user-drag: none;
+  }
+
+  laceleaf-page-viewer:not([data-state="loaded"]) .laceleaf-page-image,
+  laceleaf-page-viewer:not([data-state="loaded"]) .laceleaf-page-text,
+  laceleaf-page-viewer:not([data-state="loaded"]) .laceleaf-page-boxes {
+    visibility: hidden;
+  }
+
+  laceleaf-page-viewer .laceleaf-page-text {
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    line-height: 1;
+    user-select: text;
+    -webkit-user-select: text;
+    cursor: text;
+  }
+
+  laceleaf-page-viewer .laceleaf-page-text span {
+    position: absolute;
+    white-space: pre;
+    transform-origin: 0 0;
+  }
+
+  laceleaf-page-viewer .laceleaf-page-boxes {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+  }
+
+  laceleaf-page-viewer .laceleaf-page-box {
+    position: absolute;
+    box-sizing: border-box;
+    cursor: pointer;
+    pointer-events: auto;
+  }
+
+  laceleaf-page-viewer .laceleaf-page-caption[hidden],
+  laceleaf-page-viewer .laceleaf-page-note[hidden],
+  laceleaf-page-viewer .laceleaf-page-sources[hidden],
+  laceleaf-page-viewer .laceleaf-page-message:empty {
+    display: none;
+  }
+
+  /* ---------- laceleaf-player ---------- */
+  laceleaf-player {
+    display: grid;
+    grid-template-columns: var(--tp-media-width) 1fr;
+    grid-template-rows: auto auto 1fr;
+  }
+
+  laceleaf-player .tp-media {
+    grid-row: 1 / span 3;
+    align-self: start;
+    line-height: 0;
+  }
+
+  laceleaf-player .tp-video {
+    width: 100%;
+    max-height: 100%;
+    display: block;
+  }
+
+  laceleaf-player audio.tp-video {
+    display: none;
+  }
+
+  laceleaf-player[audio] {
+    grid-template-columns: 1fr;
+  }
+
+  laceleaf-player[audio] .tp-media {
+    display: none;
+  }
+
+  /* `stacked`: video above the timeline at the element's width; an audio player is unchanged. */
+  laceleaf-player[stacked]:not([audio]) {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto auto auto 1fr;
+  }
+
+  laceleaf-player[stacked]:not([audio]) .tp-media {
+    grid-row: auto;
+  }
+
+  laceleaf-player[stacked]:not([audio]) .tp-video {
+    max-height: 60cqh;
+    object-fit: contain;
+  }
+
+  laceleaf-player .tp-bar {
+    display: flex;
+    align-items: center;
+  }
+
+  laceleaf-player .tp-bar button {
+    display: inline-flex;
+    align-items: center;
+    cursor: pointer;
+  }
+
+  laceleaf-player .tp-bar button svg {
+    width: 14px;
+    height: 14px;
+    pointer-events: none;
+  }
+
+  laceleaf-player .tp-extra {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+  }
+
+  laceleaf-player .tp-map {
+    position: relative;
+    height: var(--tp-map-height);
+    cursor: pointer;
+    overflow: hidden;
+  }
+
+  laceleaf-player .tp-mband {
+    position: absolute;
+    top: 2px;
+    bottom: 2px;
+    min-width: 1px;
+  }
+
+  laceleaf-player .tp-window {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    pointer-events: none;
+  }
+
+  laceleaf-player .tp-mhead {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 2px;
+    margin-left: -1px;
+    pointer-events: none;
+  }
+
+  laceleaf-player .tp-lane {
+    position: relative;
+    height: var(--tp-lane-height);
+    min-height: 40px;
+    overflow: hidden;
+    cursor: crosshair;
+    user-select: none;
+  }
+
+  laceleaf-player .tp-wave {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 14px;
+    bottom: 14px;
+    width: 100%;
+    height: max(16px, calc(100% - 28px));
+  }
+
+  laceleaf-player[data-has-rows] .tp-wave {
+    top: min(calc(16px + var(--tp-band-height)), calc(100% - 30px));
+    height: max(16px, calc(100% - 30px - var(--tp-band-height)));
+  }
+
+  laceleaf-player .tp-wave-status {
+    position: absolute;
+    left: 8px;
+    bottom: 18px;
+    pointer-events: none;
+  }
+
+  laceleaf-player .tp-ticks {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 14px;
+    pointer-events: none;
+  }
+
+  laceleaf-player .tp-tick {
+    position: absolute;
+    bottom: 0;
+  }
+
+  laceleaf-player .tp-bands {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 14px;
+    height: min(var(--tp-band-height), max(14px, calc(100% - 44px)));
+  }
+
+  laceleaf-player .tp-band {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    min-width: 2px;
+    box-sizing: border-box;
+    overflow: hidden;
+  }
+
+  laceleaf-player .tp-band.is-current {
+    z-index: 1;
+  }
+
+  laceleaf-player .tp-label {
+    display: block;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  laceleaf-player .tp-markers {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 0;
+    height: 14px;
+  }
+
+  laceleaf-player .tp-marker {
+    position: absolute;
+    top: 0;
+    width: 10px;
+    height: 12px;
+    margin-left: -5px;
+    clip-path: polygon(0 0, 100% 0, 50% 100%);
+    cursor: pointer;
+  }
+
+  laceleaf-player .tp-marker-label {
+    position: absolute;
+    left: 12px;
+    top: -1px;
+    white-space: nowrap;
+  }
+
+  laceleaf-player .tp-playhead {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 2px;
+    margin-left: -1px;
+    pointer-events: none;
+    z-index: 2;
+  }
+
+  laceleaf-player[compact] {
+    display: flex;
+    align-items: center;
+  }
+
+  laceleaf-player[compact] .tp-media,
+  laceleaf-player[compact] .tp-map,
+  laceleaf-player[compact] .tp-prev,
+  laceleaf-player[compact] .tp-next,
+  laceleaf-player[compact] .tp-loop,
+  laceleaf-player[compact] .tp-rate,
+  laceleaf-player[compact] .tp-ticks,
+  laceleaf-player[compact]:not([data-has-rows]) .tp-bands {
+    display: none;
+  }
+
+  laceleaf-player[compact] .tp-bar {
+    display: contents;
+  }
+
+  laceleaf-player[compact] .tp-play {
+    order: 1;
+    flex: none;
+  }
+
+  laceleaf-player[compact] .tp-lane {
+    order: 2;
+    flex: 1 1 auto;
+    min-width: 0;
+    height: var(--tp-compact-height);
+    min-height: 24px;
+  }
+
+  laceleaf-player[compact] .tp-time {
+    order: 3;
+    flex: none;
+  }
+
+  laceleaf-player[compact] .tp-extra {
+    order: 4;
+    margin-left: 0;
+    flex: none;
+  }
+
+  laceleaf-player[compact] .tp-wave {
+    top: 2px;
+    bottom: 2px;
+    height: max(12px, calc(100% - 4px));
+  }
+
+  laceleaf-player[compact][data-has-rows] .tp-wave {
+    top: min(calc(2px + var(--tp-band-height)), calc(100% - 16px));
+    height: max(12px, calc(100% - 4px - var(--tp-band-height)));
+  }
+
+  laceleaf-player[compact] .tp-wave-status {
+    bottom: 4px;
+  }
+
+  /* ---------- laceleaf-transcript ---------- */
+  /* The element is capped at its container's height and the list takes the rest, so the list scrolls itself. */
+  laceleaf-transcript {
+    display: flex;
+    flex-direction: column;
+    max-height: 100%;
+  }
+
+  laceleaf-transcript .laceleaf-transcript-segments {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+  }
+
+  laceleaf-transcript .laceleaf-segment {
+    display: flex;
+    align-items: baseline;
+  }
+
+  laceleaf-transcript .laceleaf-segment[role="button"] {
+    cursor: pointer;
+  }
+
+  laceleaf-transcript .laceleaf-segment-time,
+  laceleaf-transcript .laceleaf-segment-speaker {
+    flex-shrink: 0;
+  }
+
+  laceleaf-transcript .laceleaf-segment-text {
+    flex: 1;
+    unicode-bidi: plaintext;
+    text-align: start;
+  }
+
+  /* ---------- laceleaf-text-view ---------- */
+  laceleaf-text-view {
+    display: block;
+  }
+
+  laceleaf-text-view .laceleaf-text-body {
+    text-align: start;
+  }
+
+  laceleaf-text-view .cm-editor {
+    height: 100%;
+  }
+
+  laceleaf-text-view .cm-line {
+    unicode-bidi: plaintext;
+  }
+
+  laceleaf-text-view[dir="ltr"] .cm-line,
+  laceleaf-text-view[dir="rtl"] .cm-line {
+    unicode-bidi: isolate;
+  }
+
+  laceleaf-text-view .laceleaf-text-body[data-cut-before] .cm-content > .cm-line:first-child::before,
+  laceleaf-text-view .laceleaf-text-body[data-cut-after] .cm-content > .cm-line:last-child::after {
+    content: "\2026";
+  }
+
+  laceleaf-text-view mark.laceleaf-span {
+    cursor: pointer;
+  }
+
+  /* ---------- laceleaf-gallery ---------- */
+  laceleaf-gallery {
+    display: block;
+  }
+
+  laceleaf-gallery [hidden] {
+    display: none !important;
+  }
+
+  laceleaf-gallery .laceleaf-gallery-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+  }
+
+  laceleaf-gallery[data-layout="strip"] .laceleaf-gallery-list {
+    display: flex;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+  }
+
+  laceleaf-gallery .laceleaf-gallery-item {
+    display: flex;
+    flex-direction: column;
+    text-align: start;
+    cursor: pointer;
+    min-width: 0;
+  }
+
+  laceleaf-gallery[data-layout="strip"] button.laceleaf-gallery-item {
+    flex: 0 0 132px;
+  }
+
+  laceleaf-gallery[data-layout="strip"] .laceleaf-gallery-item:not(button) {
+    flex: 0 0 auto;
+  }
+
+  laceleaf-gallery[data-layout="strip"] .laceleaf-gallery-item[data-has-boxes] {
+    flex: 0 0 132px;
+    box-sizing: border-box;
+  }
+
+  laceleaf-gallery .laceleaf-gallery-frame {
+    position: relative;
+    display: block;
+    width: 100%;
+    aspect-ratio: 4 / 3;
+    overflow: hidden;
+  }
+
+  laceleaf-gallery .laceleaf-gallery-img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+  }
+
+  laceleaf-gallery .laceleaf-gallery-boxes {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+  }
+
+  laceleaf-gallery .laceleaf-gallery-box {
+    position: absolute;
+    box-sizing: border-box;
+    padding: 0;
+    margin: 0;
+    cursor: pointer;
+    pointer-events: auto;
+    overflow: visible;
+  }
+
+  laceleaf-gallery .laceleaf-gallery-box-label {
+    position: absolute;
+    left: 0;
+    top: 0;
+    max-width: 100%;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    pointer-events: none;
+  }
+
+  laceleaf-gallery .laceleaf-gallery-badge {
+    position: absolute;
+    right: 2px;
+    bottom: 2px;
+  }
+
+  laceleaf-gallery .laceleaf-gallery-label,
+  laceleaf-gallery .laceleaf-gallery-sublabel {
+    display: block;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* ---------- laceleaf-table ---------- */
+  laceleaf-table {
+    display: block;
+    overflow: auto;
+  }
+
+  /* data-show and filters set `hidden` on rows and cells; it wins over a page rule that sets display. */
+  laceleaf-table [hidden],
+  laceleaf-table[hidden] {
+    display: none !important;
+  }
+
+  laceleaf-table .tt-mount {
+    width: 100%;
+  }
+
+  laceleaf-table .tt-row {
+    cursor: default;
+  }
+
+  laceleaf-table .cell-clamp {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 3;
+    overflow: hidden;
+    white-space: normal;
+    overflow-wrap: break-word;
+  }
+
+  laceleaf-table.tt-preview .cell-clamp {
+    -webkit-line-clamp: 1;
+  }
+
+  laceleaf-table .tt-head-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    max-width: 100%;
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  laceleaf-table .tt-head-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  laceleaf-table .tabulator .tabulator-header .tabulator-col .tabulator-col-content .tabulator-col-title {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  laceleaf-table .tabulator .tabulator-header .tabulator-col .tabulator-col-content .tabulator-header-popup-button {
+    order: 2;
+    flex: none;
+    margin-left: auto;
+    padding: 0 2px;
+  }
+
+  laceleaf-table .tabulator .tabulator-header .tabulator-col.num .tabulator-col-content .tabulator-col-title {
+    justify-content: flex-end;
+  }
+
+  laceleaf-table .tabulator .tabulator-header .tabulator-col[aria-sort="none"] .tabulator-col-sorter {
+    display: none;
+  }
+
+  laceleaf-table .tabulator .tabulator-header .tabulator-col.tabulator-sortable[aria-sort="none"] .tabulator-col-title {
+    padding-right: 0;
+  }
+
+  laceleaf-table .tabulator .tabulator-header .tabulator-col.tabulator-sortable[aria-sort="ascending"] .tabulator-col-title,
+  laceleaf-table .tabulator .tabulator-header .tabulator-col.tabulator-sortable[aria-sort="descending"] .tabulator-col-title {
+    padding-right: 16px;
+  }
+
+  laceleaf-table:not([data-fixed-height]) .tabulator .tabulator-tableholder {
+    height: auto !important;
+  }
+
+  laceleaf-table .tabulator .tabulator-tableholder .tabulator-placeholder {
+    justify-content: flex-start;
+  }
+
+  laceleaf-table .tabulator .tabulator-tableholder .tabulator-placeholder .tabulator-placeholder-contents {
+    position: sticky;
+    left: 0;
+    margin-left: 0 !important;
+    box-sizing: border-box;
+    max-width: 100%;
+    padding: 8px 10px;
+  }
+
+  laceleaf-table .tabulator[tabulator-layout="fitColumns"] .tabulator-row .tabulator-cell {
+    white-space: normal;
+  }
+
+  laceleaf-table .tt-part-cell + .tt-part-cell {
+    margin-left: 8px;
+  }
+
+  laceleaf-table .tabulator-group .tabulator-arrow {
+    display: none;
+  }
+
+  laceleaf-table .tabulator-cell.num,
+  laceleaf-table .tabulator-col.num {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* ---------- laceleaf-filter ---------- */
+  laceleaf-filter {
+    display: inline-block;
+  }
+
+  laceleaf-filter .tf-button,
+  laceleaf-filter .tf-select {
+    cursor: pointer;
+  }
+
+  /* ---------- laceleaf-entry ---------- */
+  laceleaf-entry {
+    display: inline-flex;
+    align-items: baseline;
+    position: relative;
+  }
+
+  laceleaf-entry .te-input {
+    flex: 1;
+    min-width: 0;
+  }
+
+  laceleaf-entry .te-hint {
+    white-space: nowrap;
+  }
+
+  laceleaf-entry .te-hint:not(:empty)::before {
+    content: "Tab \2192  ";
+  }
+
+  /* ---------- laceleaf-citation ---------- */
+  laceleaf-citation {
+    display: block;
+  }
+
+  laceleaf-citation .tc-head {
+    display: flex;
+    align-items: baseline;
+  }
+
+  laceleaf-citation .tc-open,
+  laceleaf-citation .tc-play {
+    cursor: pointer;
+  }
+
+  laceleaf-citation .tc-status {
+    margin-left: auto;
+    white-space: nowrap;
+  }
+
+  laceleaf-citation .tc-body {
+    display: flex;
+    align-items: flex-start;
+  }
+
+  laceleaf-citation .tc-page,
+  laceleaf-citation .tc-noimage {
+    flex: none;
+    width: var(--tc-page-width);
+  }
+
+  laceleaf-citation .tc-quote,
+  laceleaf-citation .tc-text {
+    min-width: 0;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+  }
+
+  /* ---------- laceleaf-inspector ---------- */
+  laceleaf-inspector {
+    display: block;
+  }
+
+  laceleaf-inspector .ti-table {
+    width: 100%;
+    border-collapse: collapse;
+  }
+
+  laceleaf-inspector th {
+    text-align: left;
+    white-space: nowrap;
+  }
+
+  laceleaf-inspector td {
+    vertical-align: top;
+  }
+
+  laceleaf-inspector tr.ti-field {
+    cursor: default;
+  }
+
+  laceleaf-inspector .ti-name {
+    white-space: nowrap;
+  }
+
+  laceleaf-inspector .ti-cell {
+    width: 100%;
+  }
+
+  laceleaf-inspector .ti-value:not([type="checkbox"]) {
+    box-sizing: border-box;
+    width: 100%;
+    resize: vertical;
+  }
+
+  laceleaf-inspector input[type="checkbox"].ti-value {
+    width: auto;
+    cursor: pointer;
+  }
+
+  laceleaf-inspector .ti-sources {
+    white-space: nowrap;
+    text-align: right;
+  }
+
+  laceleaf-inspector .ti-check {
+    display: inline-flex;
+    align-items: center;
+    cursor: pointer;
+  }
+
+  laceleaf-inspector .ti-check:has(:disabled) {
+    cursor: default;
+  }
+
+  /* layout="stack": each field is a block of name, box, then sources; the table header is dropped. */
+  laceleaf-inspector[layout="stack"] .ti-table,
+  laceleaf-inspector[layout="stack"] tbody,
+  laceleaf-inspector[layout="stack"] tr.ti-field,
+  laceleaf-inspector[layout="stack"] td {
+    display: block;
+  }
+
+  laceleaf-inspector[layout="stack"] thead,
+  laceleaf-inspector[layout="stack"] tr.ti-field[data-uncited] .ti-sources,
+  laceleaf-inspector[layout="stack"] .ti-evidence[data-empty] {
+    display: none;
+  }
+
+  laceleaf-inspector[layout="stack"] .ti-name {
+    white-space: normal;
+  }
+
+  laceleaf-inspector[layout="stack"] .ti-cell {
+    width: auto;
+  }
+
+  laceleaf-inspector[layout="stack"] .ti-sources {
+    text-align: left;
+  }
+  /* === laceleaf-base:end === */
+
+  /* ========== Default theme ========== */
+
+  /* ---------- laceleaf-page-viewer ---------- */
+  laceleaf-page-viewer {
+    font-family: var(--laceleaf-font);
+    font-size: 13px;
+    line-height: 1.4;
+    color: var(--laceleaf-text);
+  }
+
+  laceleaf-page-viewer:not([data-state="loaded"]) .laceleaf-page-frame {
+    min-height: 8rem;
+    background-color: var(--laceleaf-bg-muted);
+  }
+
+  laceleaf-page-viewer .laceleaf-page-text,
+  laceleaf-page-viewer .laceleaf-page-text span {
+    color: transparent;
+  }
+
+  laceleaf-page-viewer .laceleaf-page-text ::selection,
+  laceleaf-page-viewer .laceleaf-page-text::selection {
+    background-color: color-mix(in srgb, var(--laceleaf-accent) 30%, transparent);
+    color: transparent;
+  }
+
+  laceleaf-page-viewer .laceleaf-page-box {
+    border: 2px solid var(--laceleaf-highlight);
+    border-radius: var(--laceleaf-radius);
+    background-color: var(--laceleaf-highlight-bg, color-mix(in srgb, var(--laceleaf-highlight) 25%, transparent));
+  }
+
+  laceleaf-page-viewer .laceleaf-page-box[data-active] {
+    border-color: var(--laceleaf-highlight-active);
+    background-color: var(--laceleaf-highlight-active-bg, color-mix(in srgb, var(--laceleaf-highlight-active) 25%, transparent));
+  }
+
+  laceleaf-page-viewer .laceleaf-page-box:focus-visible {
+    outline: 2px solid var(--laceleaf-focus);
+    outline-offset: 2px;
+  }
+
+  laceleaf-page-viewer .laceleaf-page-caption {
+    margin: 4px 0 0;
+    color: var(--laceleaf-text-muted);
+    font-size: 12px;
+  }
+
+  laceleaf-page-viewer .laceleaf-page-message {
+    margin: 4px 0 0;
+    color: var(--laceleaf-text-muted);
+    font-size: 12px;
+  }
+
+  laceleaf-page-viewer[data-state="error"] .laceleaf-page-message {
+    color: var(--laceleaf-bad-text);
+  }
+
+  laceleaf-page-viewer .laceleaf-page-note {
+    margin: 0 0 4px;
+    padding: 3px 6px;
+    border-inline-start: 3px solid var(--laceleaf-warn-border);
+    background-color: var(--laceleaf-warn-bg);
+    color: var(--laceleaf-warn-text);
+    font-size: 12px;
+  }
+
+  laceleaf-page-viewer .laceleaf-page-sources {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin: 0 0 6px;
+    font-size: 12px;
+    color: var(--laceleaf-text-muted);
+  }
+
+  laceleaf-page-viewer .laceleaf-page-sources button {
+    padding: 1px 6px;
+    border: 1px solid var(--laceleaf-border);
+    border-radius: var(--laceleaf-radius);
+    background: var(--laceleaf-bg);
+    color: var(--laceleaf-text);
+    cursor: pointer;
+    font: inherit;
+    line-height: 1.3;
+  }
+
+  laceleaf-page-viewer .laceleaf-page-sources button:disabled {
+    opacity: 0.4;
+    cursor: default;
+  }
+
+  /* ---------- laceleaf-player ---------- */
+  laceleaf-player {
+    column-gap: 8px;
+    row-gap: 4px;
+    font-family: var(--laceleaf-font);
+    font-size: 13px;
+    line-height: 1.4;
+    color: var(--laceleaf-text);
+  }
+
+  laceleaf-player .tp-media {
+    background: var(--laceleaf-bg-muted);
+  }
+
+  laceleaf-player .tp-bar {
+    gap: 4px;
+  }
+
+  laceleaf-player .tp-bar button {
+    font: inherit;
+    gap: 4px;
+    height: 26px;
+    padding: 0 8px;
+    border: 1px solid var(--laceleaf-border);
+    border-radius: var(--laceleaf-radius);
+    background: var(--laceleaf-bg);
+    color: var(--laceleaf-text);
+  }
+
+  laceleaf-player .tp-bar button[aria-pressed="true"] {
+    background: var(--laceleaf-bg-selected);
+    border-color: var(--laceleaf-accent);
+  }
+
+  laceleaf-player .tp-time {
+    font-family: var(--laceleaf-font-mono);
+    font-size: 12px;
+    min-width: 11em;
+    padding: 0 4px;
+  }
+
+  laceleaf-player .tp-extra {
+    gap: 4px;
+  }
+
+  laceleaf-player .tp-map {
+    background: var(--laceleaf-bg-muted);
+  }
+
+  laceleaf-player .tp-mband {
+    background: var(--laceleaf-band);
+  }
+
+  laceleaf-player .tp-mband.is-current {
+    background: var(--laceleaf-band-current);
+  }
+
+  laceleaf-player .tp-window {
+    border: 1px solid var(--laceleaf-accent);
+  }
+
+  laceleaf-player .tp-mhead {
+    background: var(--laceleaf-playhead);
+  }
+
+  laceleaf-player .tp-lane {
+    background: var(--laceleaf-bg);
+    border: 1px solid var(--laceleaf-border);
+    border-radius: var(--laceleaf-radius);
+  }
+
+  laceleaf-player .tp-wave-status {
+    font-size: 11px;
+    color: var(--laceleaf-text-muted);
+  }
+
+  laceleaf-player[data-peaks="loading"] .tp-wave-status::before {
+    content: "";
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    margin-right: 5px;
+    border-radius: 50%;
+    background: var(--laceleaf-wave);
+    animation: tp-pulse 1s ease-in-out infinite alternate;
+  }
+
+  @keyframes tp-pulse {
+    from { opacity: 0.25; }
+    to { opacity: 1; }
+  }
+
+  laceleaf-player .tp-tick {
+    font-size: 10px;
+    color: var(--laceleaf-text-muted);
+    padding-left: 2px;
+    border-left: 1px solid var(--laceleaf-border);
+  }
+
+  laceleaf-player .tp-band {
+    background: color-mix(in srgb, var(--laceleaf-band) 82%, transparent);
+    color: var(--laceleaf-band-fg);
+    border-left: 1px solid color-mix(in srgb, var(--laceleaf-band-fg) 25%, transparent);
+  }
+
+  laceleaf-player .tp-band.is-current {
+    outline: 2px solid var(--laceleaf-band-current);
+    outline-offset: -2px;
+  }
+
+  laceleaf-player .tp-label {
+    font-size: 11px;
+    padding: 1px 4px;
+  }
+
+  laceleaf-player .tp-marker {
+    padding: 0;
+    border: 0;
+    background: var(--laceleaf-marker);
+  }
+
+  laceleaf-player .tp-marker-label {
+    font-size: 10px;
+    color: var(--laceleaf-marker);
+  }
+
+  laceleaf-player .tp-playhead {
+    background: var(--laceleaf-playhead);
+  }
+
+  laceleaf-player[compact] {
+    gap: 8px;
+  }
+
+  /* ---------- laceleaf-transcript ---------- */
+  laceleaf-transcript {
+    font-family: var(--laceleaf-font);
+    font-size: 13px;
+    line-height: 1.4;
+    color: var(--laceleaf-text);
+  }
+
+  laceleaf-transcript .laceleaf-transcript-segments {
+    border: 1px solid var(--laceleaf-border);
+    border-radius: var(--laceleaf-radius);
+    background-color: var(--laceleaf-bg);
+  }
+
+  laceleaf-transcript .laceleaf-segment {
+    gap: 8px;
+    padding: 4px 8px;
+    border-inline-start: 3px solid transparent;
+    border-bottom: 1px solid color-mix(in srgb, var(--laceleaf-border) 45%, transparent);
+  }
+
+  laceleaf-transcript .laceleaf-segment:last-child {
+    border-bottom: 0;
+  }
+
+  laceleaf-transcript .laceleaf-segment[role="button"]:hover {
+    background-color: var(--laceleaf-bg-muted);
+  }
+
+  laceleaf-transcript .laceleaf-segment[data-active] {
+    background-color: var(--laceleaf-bg-selected);
+    border-inline-start-color: var(--laceleaf-highlight-active);
+  }
+
+  laceleaf-transcript .laceleaf-segment[aria-disabled="true"] {
+    color: var(--laceleaf-text-muted);
+  }
+
+  laceleaf-transcript .laceleaf-segment:focus-visible {
+    outline: 2px solid var(--laceleaf-focus);
+    outline-offset: -2px;
+  }
+
+  laceleaf-transcript .laceleaf-segment-time {
+    color: var(--laceleaf-text-muted);
+    font-family: var(--laceleaf-font-mono);
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  laceleaf-transcript .laceleaf-segment-speaker {
+    font-weight: 600;
+  }
+
+  /* ---------- laceleaf-text-view ---------- */
+  laceleaf-text-view {
+    font-family: var(--laceleaf-font);
+    font-size: 13px;
+    line-height: 1.45;
+    color: var(--laceleaf-text);
+  }
+
+  laceleaf-text-view .laceleaf-text-body[data-cut-before] .cm-content > .cm-line:first-child::before,
+  laceleaf-text-view .laceleaf-text-body[data-cut-after] .cm-content > .cm-line:last-child::after {
+    color: var(--laceleaf-text-muted);
+  }
+
+  laceleaf-text-view mark.laceleaf-span {
+    background-color: var(--laceleaf-highlight-bg, color-mix(in srgb, var(--laceleaf-highlight) 30%, transparent));
+    color: inherit;
+    border-radius: var(--laceleaf-radius);
+  }
+
+  laceleaf-text-view mark.laceleaf-span[data-overlap] {
+    background-color: color-mix(
+      in srgb,
+      var(--laceleaf-highlight-bg, color-mix(in srgb, var(--laceleaf-highlight) 30%, transparent)) 70%,
+      var(--laceleaf-highlight)
+    );
+    text-decoration: underline;
+    text-decoration-color: var(--laceleaf-highlight);
+    text-decoration-thickness: 2px;
+  }
+
+  laceleaf-text-view mark.laceleaf-span[data-active] {
+    background-color: var(--laceleaf-highlight-active-bg, color-mix(in srgb, var(--laceleaf-highlight-active) 25%, transparent));
+    box-shadow: 0 2px 0 var(--laceleaf-highlight-active);
+  }
+
+  laceleaf-text-view mark.laceleaf-span:focus-visible {
+    outline: 2px solid var(--laceleaf-focus);
+    outline-offset: 1px;
+  }
+
+  /* ---------- laceleaf-gallery ---------- */
+  laceleaf-gallery {
+    font-family: var(--laceleaf-font);
+    font-size: 12px;
+    line-height: 1.35;
+    color: var(--laceleaf-text);
+  }
+
+  laceleaf-gallery .laceleaf-gallery-list {
+    gap: 8px;
+  }
+
+  laceleaf-gallery button.laceleaf-gallery-item {
+    color: inherit;
+    font: inherit;
+  }
+
+  laceleaf-gallery .laceleaf-gallery-item {
+    gap: 4px;
+    padding: 6px;
+    border: 1px solid var(--laceleaf-border);
+    border-radius: var(--laceleaf-radius);
+    background-color: var(--laceleaf-bg);
+  }
+
+  laceleaf-gallery .laceleaf-gallery-item:hover {
+    background-color: var(--laceleaf-bg-muted);
+  }
+
+  laceleaf-gallery .laceleaf-gallery-item[data-selected] {
+    border-color: var(--laceleaf-accent);
+    background-color: var(--laceleaf-bg-selected);
+    box-shadow: inset 0 0 0 1px var(--laceleaf-accent);
+  }
+
+  laceleaf-gallery .laceleaf-gallery-item:focus-visible {
+    outline: 2px solid var(--laceleaf-focus);
+    outline-offset: -2px;
+  }
+
+  laceleaf-gallery .laceleaf-gallery-frame {
+    background-color: var(--laceleaf-bg-muted);
+  }
+
+  laceleaf-gallery .laceleaf-gallery-item[data-state="error"] .laceleaf-gallery-frame {
+    outline: 1px solid var(--laceleaf-bad-text);
+    outline-offset: -1px;
+  }
+
+  laceleaf-gallery .laceleaf-gallery-box {
+    border: 2px solid var(--laceleaf-highlight);
+    border-radius: var(--laceleaf-radius);
+    background-color: var(--laceleaf-highlight-bg, color-mix(in srgb, var(--laceleaf-highlight) 20%, transparent));
+  }
+
+  laceleaf-gallery .laceleaf-gallery-box:hover {
+    background-color: var(--laceleaf-highlight-bg, color-mix(in srgb, var(--laceleaf-highlight) 32%, transparent));
+  }
+
+  laceleaf-gallery .laceleaf-gallery-box[data-active] {
+    border-color: var(--laceleaf-highlight-active);
+    background-color: var(--laceleaf-highlight-active-bg, color-mix(in srgb, var(--laceleaf-highlight-active) 25%, transparent));
+  }
+
+  laceleaf-gallery .laceleaf-gallery-box:focus-visible {
+    outline: 2px solid var(--laceleaf-focus);
+    outline-offset: 2px;
+  }
+
+  laceleaf-gallery .laceleaf-gallery-box-label {
+    padding: 1px 4px;
+    border-radius: var(--laceleaf-radius);
+    background-color: var(--laceleaf-highlight);
+    color: var(--laceleaf-bg);
+    font-size: 10px;
+    line-height: 1.2;
+  }
+
+  laceleaf-gallery .laceleaf-gallery-box[data-active] .laceleaf-gallery-box-label {
+    background-color: var(--laceleaf-highlight-active);
+  }
+
+  laceleaf-gallery .laceleaf-gallery-badge {
+    padding: 1px 4px;
+    background-color: color-mix(in srgb, var(--laceleaf-text) 82%, transparent);
+    color: var(--laceleaf-bg);
+    font-family: var(--laceleaf-font-mono);
+    font-size: 10px;
+    line-height: 1.2;
+  }
+
+  laceleaf-gallery .laceleaf-gallery-sublabel {
+    color: var(--laceleaf-text-muted);
+    font-size: 11px;
+  }
+
+  /* ---------- laceleaf-table ---------- */
+  laceleaf-table .tabulator {
+    border: 0;
+    background: var(--laceleaf-bg);
+    font-family: var(--laceleaf-font);
+    font-size: 13px;
+    line-height: 1.4;
+    color: var(--laceleaf-text);
+  }
+
+  laceleaf-table .tabulator .tabulator-header {
+    border-bottom: 1px solid var(--laceleaf-border);
+    background: var(--laceleaf-bg);
+    color: var(--laceleaf-text-muted);
+    font-weight: 600;
+  }
+
+  laceleaf-table .tabulator .tabulator-header .tabulator-col {
+    border-right: 0;
+    background: var(--laceleaf-bg);
+  }
+
+  laceleaf-table .tabulator .tabulator-header .tabulator-col.tabulator-sortable.tabulator-col-sorter-element:hover {
+    background: var(--laceleaf-bg-muted);
+  }
+
+  laceleaf-table .tabulator .tabulator-header .tabulator-col .tabulator-col-content {
+    padding: 5px 8px;
+  }
+
+  laceleaf-table .tabulator .tabulator-tableholder .tabulator-table {
+    background: var(--laceleaf-bg);
+    color: var(--laceleaf-text);
+  }
+
+  laceleaf-table .tabulator-row {
+    background: var(--laceleaf-bg);
+    border-bottom: 1px solid color-mix(in srgb, var(--laceleaf-border) 45%, transparent);
+  }
+
+  laceleaf-table .tabulator-row.tabulator-row-even {
+    background: var(--laceleaf-bg);
+  }
+
+  laceleaf-table .tabulator-row .tabulator-cell {
+    border-right: 0;
+    padding: 4px 8px;
+    vertical-align: top;
+  }
+
+  laceleaf-table .tabulator-row .tabulator-cell.tabulator-frozen.tabulator-frozen-right {
+    border-left: 1px solid var(--laceleaf-border);
+  }
+
+  laceleaf-table .tt-row:hover {
+    background: var(--laceleaf-bg-muted);
+  }
+
+  laceleaf-table .tt-row[aria-selected="true"] {
+    background: var(--laceleaf-bg-selected);
+  }
+
+  laceleaf-table .tt-row[aria-current="true"] {
+    box-shadow: inset 3px 0 0 var(--laceleaf-playhead);
+    background: color-mix(in srgb, var(--laceleaf-playhead) 7%, var(--laceleaf-bg));
+  }
+
+  laceleaf-table .tt-row:focus,
+  laceleaf-table .tt-group:focus {
+    outline: 2px solid var(--laceleaf-focus);
+    outline-offset: -2px;
+  }
+
+  laceleaf-table .tabulator .tabulator-tableholder:focus {
+    outline: none;
+  }
+
+  laceleaf-table .tabulator .tabulator-header .tabulator-col:focus-visible,
+  laceleaf-table .tabulator .tabulator-header .tabulator-header-popup-button:focus-visible {
+    outline: 2px solid var(--laceleaf-focus);
+    outline-offset: -2px;
+  }
+
+  laceleaf-table .tabulator-row.tt-group {
+    background: var(--laceleaf-bg-muted);
+    border-top: 1px solid var(--laceleaf-border);
+    border-bottom: 1px solid var(--laceleaf-border);
+    border-right: 0;
+    padding: 4px 8px;
+    font-weight: 600;
+    color: var(--laceleaf-text);
+  }
+
+  laceleaf-table .tabulator-row.tt-group[aria-selected="true"] {
+    background: var(--laceleaf-bg-selected);
+  }
+
+  laceleaf-table .tabulator-row.tt-rest {
+    background: var(--laceleaf-bg);
+    border-top: 1px solid var(--laceleaf-border);
+    border-bottom: 1px solid var(--laceleaf-border);
+    border-right: 0;
+    padding: 8px 8px 4px;
+    color: var(--laceleaf-text-muted);
+    font-weight: 600;
+  }
+
+  laceleaf-table .tabulator-row.tt-group span,
+  laceleaf-table .tabulator-row.tt-rest span {
+    color: inherit;
+    margin-left: 0;
+  }
+
+  laceleaf-table .tabulator .tabulator-tableholder .tabulator-placeholder .tabulator-placeholder-contents {
+    color: var(--laceleaf-text-muted);
+    font-size: 13px;
+    font-weight: 400;
+  }
+
+  laceleaf-table.tt-preview .tabulator {
+    font-size: 12px;
+    line-height: 1.3;
+  }
+
+  laceleaf-table.tt-preview .tabulator .tabulator-header .tabulator-col .tabulator-col-content,
+  laceleaf-table.tt-preview .tabulator-row .tabulator-cell {
+    padding: 3px 6px;
+  }
+
+  /* ---------- laceleaf-filter ---------- */
+  laceleaf-filter {
+    font-family: var(--laceleaf-font);
+    font-size: 13px;
+  }
+
+  laceleaf-filter .tf-button,
+  laceleaf-filter .tf-select {
+    height: 26px;
+    padding: 0 8px;
+    border: 1px solid var(--laceleaf-border);
+    border-radius: var(--laceleaf-radius);
+    background: var(--laceleaf-bg);
+    color: var(--laceleaf-text);
+    font: inherit;
+  }
+
+  laceleaf-filter .tf-select {
+    padding: 0 6px;
+  }
+
+  laceleaf-filter .tf-button[aria-pressed="true"],
+  laceleaf-filter[data-on] .tf-select {
+    background: var(--laceleaf-bg-selected);
+    border-color: var(--laceleaf-accent);
+  }
+
+  /* ---------- laceleaf-entry ---------- */
+  laceleaf-entry {
+    gap: 6px;
+    font-family: var(--laceleaf-font);
+    font-size: 13px;
+  }
+
+  laceleaf-entry .te-input {
+    min-width: 16em;
+    padding: 4px 8px;
+    border: 1px solid var(--laceleaf-border);
+    border-radius: var(--laceleaf-radius);
+    background: var(--laceleaf-bg);
+    color: var(--laceleaf-text);
+    font: inherit;
+  }
+
+  laceleaf-entry .te-input:focus {
+    outline: 2px solid var(--laceleaf-focus);
+    outline-offset: -1px;
+  }
+
+  laceleaf-entry .te-hint {
+    color: var(--laceleaf-text-muted);
+    font-size: 12px;
+  }
+
+  /* ---------- laceleaf-citation ---------- */
+  laceleaf-citation {
+    font-family: var(--laceleaf-font);
+    font-size: 13px;
+    line-height: 1.4;
+    color: var(--laceleaf-text);
+  }
+
+  laceleaf-citation .tc-item {
+    padding: 6px 8px;
+    border-radius: var(--laceleaf-radius);
+    background: var(--laceleaf-bg-muted);
+  }
+
+  laceleaf-citation .tc-item + .tc-item {
+    margin-top: 6px;
+  }
+
+  laceleaf-citation .tc-head {
+    gap: 8px;
+  }
+
+  laceleaf-citation .tc-open {
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--laceleaf-accent);
+    font: inherit;
+    text-align: left;
+  }
+
+  laceleaf-citation .tc-open:hover {
+    text-decoration: underline;
+  }
+
+  laceleaf-citation .tc-open:focus-visible,
+  laceleaf-citation .tc-play:focus-visible {
+    outline: 2px solid var(--laceleaf-focus);
+    outline-offset: 1px;
+  }
+
+  laceleaf-citation .tc-label {
+    color: var(--laceleaf-text-muted);
+  }
+
+  laceleaf-citation .tc-status {
+    color: var(--laceleaf-text-muted);
+    font-size: 12px;
+  }
+
+  laceleaf-citation .tc-item[data-status="not_located"] .tc-status,
+  laceleaf-citation .tc-item[data-approximate] .tc-status {
+    color: var(--laceleaf-warn-text);
+  }
+
+  laceleaf-citation .tc-item[data-status="not_located"] {
+    background: var(--laceleaf-warn-bg);
+  }
+
+  laceleaf-citation .tc-item[data-status="gone"] .tc-status,
+  laceleaf-citation .tc-item[data-status="error"] .tc-status {
+    color: var(--laceleaf-bad-text);
+  }
+
+  laceleaf-citation .tc-play {
+    height: 22px;
+    padding: 0 8px;
+    border: 1px solid var(--laceleaf-border);
+    border-radius: var(--laceleaf-radius);
+    background: var(--laceleaf-bg);
+    color: var(--laceleaf-text);
+    font: inherit;
+    font-size: 12px;
+  }
+
+  laceleaf-citation .tc-body {
+    gap: 8px;
+    margin-top: 4px;
+  }
+
+  laceleaf-citation .tc-page {
+    background: var(--laceleaf-bg);
+  }
+
+  laceleaf-citation .tc-text {
+    color: var(--laceleaf-text-muted);
+  }
+
+  laceleaf-citation mark {
+    background: var(--laceleaf-highlight-bg, color-mix(in srgb, var(--laceleaf-highlight) 35%, transparent));
+    color: var(--laceleaf-text);
+  }
+
+  laceleaf-citation .tc-quote[data-missing] {
+    color: var(--laceleaf-text-muted);
+    text-decoration: line-through;
+  }
+
+  laceleaf-citation .tc-none {
+    color: var(--laceleaf-text-muted);
+  }
+
+  laceleaf-citation .tc-noimage {
+    box-sizing: border-box;
+    padding: 8px;
+    border: 1px dashed var(--laceleaf-border);
+    border-radius: var(--laceleaf-radius);
+    color: var(--laceleaf-text-muted);
+    font-size: 12px;
+  }
+
+  /* ---------- laceleaf-inspector ---------- */
+  laceleaf-inspector {
+    font-family: var(--laceleaf-font);
+    font-size: 13px;
+    line-height: 1.4;
+    color: var(--laceleaf-text);
+  }
+
+  laceleaf-inspector th {
+    padding: 4px 8px;
+    border-bottom: 1px solid var(--laceleaf-border);
+    color: var(--laceleaf-text-muted);
+    font-weight: 600;
+  }
+
+  laceleaf-inspector td {
+    padding: 4px 8px;
+    border-bottom: 1px solid color-mix(in srgb, var(--laceleaf-border) 45%, transparent);
+  }
+
+  laceleaf-inspector tr.ti-field[aria-selected="true"] {
+    background: var(--laceleaf-bg-selected);
+  }
+
+  laceleaf-inspector tr.ti-field[data-edited] .ti-name {
+    box-shadow: inset 3px 0 0 var(--laceleaf-accent);
+  }
+
+  laceleaf-inspector .ti-name {
+    font-weight: 600;
+  }
+
+  laceleaf-inspector .ti-value:not([type="checkbox"]) {
+    padding: 3px 6px;
+    border: 1px solid var(--laceleaf-border);
+    border-radius: var(--laceleaf-radius);
+    background: var(--laceleaf-bg);
+    color: var(--laceleaf-text);
+    font: inherit;
+  }
+
+  laceleaf-inspector input[type="checkbox"].ti-value {
+    accent-color: var(--laceleaf-accent);
+  }
+
+  laceleaf-inspector .ti-value[readonly],
+  laceleaf-inspector .ti-value:disabled {
+    background: var(--laceleaf-bg-muted);
+    color: var(--laceleaf-text-muted);
+  }
+
+  laceleaf-inspector .ti-value:focus {
+    outline: 2px solid var(--laceleaf-focus);
+    outline-offset: -1px;
+  }
+
+  laceleaf-inspector .ti-original {
+    color: var(--laceleaf-text-muted);
+    font-size: 12px;
+  }
+
+  laceleaf-inspector .ti-edited {
+    color: var(--laceleaf-accent);
+    font-weight: 600;
+  }
+
+  laceleaf-inspector .ti-sources {
+    color: var(--laceleaf-text-muted);
+  }
+
+  laceleaf-inspector tr.ti-field[data-missing] .ti-sources {
+    color: var(--laceleaf-warn-text);
+  }
+
+  laceleaf-inspector .ti-evidence {
+    margin-top: 8px;
+  }
+
+  laceleaf-inspector .ti-check {
+    gap: 6px;
+  }
+
+  laceleaf-inspector[layout="stack"] tr.ti-field {
+    padding: 4px 0;
+    border-bottom: 1px solid color-mix(in srgb, var(--laceleaf-border) 45%, transparent);
+  }
+
+  laceleaf-inspector[layout="stack"] td {
+    padding: 2px 8px;
+    border-bottom: 0;
+  }
+
+  laceleaf-inspector[layout="stack"] .ti-sources {
+    font-size: 12px;
+  }
+}

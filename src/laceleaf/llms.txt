@@ -1,0 +1,48 @@
+# laceleaf
+
+> Search, cite, extract, and show a folder of documents (PDFs with OCR, HTML, plain text, audio; any other file type through your own parser, `help(laceleaf.tool)`). Read `AGENTS.md` and `example_app.py` next to this file; `help()` on any name below gives details.
+
+## Quickstart
+
+```python
+from http.server import BaseHTTPRequestHandler
+from pydantic import BaseModel
+import laceleaf, laceleaf_tools
+from laceleaf import ui
+
+class Record(BaseModel):
+    project: str | None = None
+    amount: float | None = None
+b = laceleaf.open("project.bucket", create=True)
+b.sync_folder("files", "docs")
+laceleaf_tools.read_pages(b, "files")                                    # PDFs + OCR -> b["page_text"]
+laceleaf_tools.ocr(b, "files", engine="rapidocr:auto")                   # re-OCR scans or garbled text
+b.run(laceleaf_tools.html_text, over="files", into="web_text")           # HTML visible text
+b.run(laceleaf_tools.plain_text, over="files", into="notes")             # plain text (auto charset)
+b.run(laceleaf_tools.transcribe_audio, over="files", into="transcripts") # audio/video -> t0, t1, text
+hits = b.search(["page_text", "web_text", "notes"], "harbor", snippets=True, highlights=True).rows()
+pdf_hit = next(h for h in hits if h["page"] is not None)
+png = b.render_page(pdf_hit["unit_ref"], page=pdf_hit["page"])        # PNG path; boxes 0-1 top-left
+b.run(laceleaf_tools.extract(schema=Record, input="selection", model="anthropic/claude-haiku-5-5"),
+      over=b["page_text"], group_by="file", into="records")           # one cited record per file
+records = b["records"].to_records()
+b.add_table("fixes", [{"file": records[0]["file"], "field": "amount", "value": "0"}],
+            key=["file", "field"], mode="append")                     # upsert fixes; revert with b.delete_rows("fixes", [(file, field)])
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if ui.handle_http(self, b): return  # /laceleaf/ui/*, /laceleaf/page/*, /laceleaf/file/*, /laceleaf/peaks/*, /laceleaf/citation
+```
+
+## Bucket & Relation
+
+- `laceleaf.open(path, create=True)` / `sync_folder(name, folder, suffixes=)` / `add_files(name, paths)` / `add_table(name, rows, key=, mode=, types=, sequence=)` (no `key=`: keyless) / `delete_rows(name, keys)`. AGENTS.md 1, 4, 8
+- `run(tool, over=, into=, group_by=)` / `search([names], q, snippets=, highlights=)` / `cite(unit_ref, quote=, field=, at=)` / `read(ref)` / `Citation.to_dict(chain=)` / `render_page(unit_ref, page=)`. AGENTS.md 2, 3
+- `names()` / `errors()` / `sql(q, params=)` / `publish(url)` / `Relation.search` / `filter` / `order` / `rows()`. AGENTS.md 1, 5, 8
+- `status()` / `plan()` / `refresh()` / `accept_changes(layer)` (drift & recipes); `snapshot(name)` / `snapshots()` / `restore(name)` / `drop_snapshot(name)` / `open(path, snapshot=name)`.
+
+## laceleaf_tools & laceleaf.ui
+
+- `read_pages`, `ocr` (`rapidocr:auto`, `rapidocr:ar`, ...), `html_text`, `plain_text`, `extract`, `transcribe_audio`, `find_mentions`, `embed`, `Relation.similar`. AGENTS.md 1, 6
+- `ui.handle_http(handler, b)` / `wsgi_app` / `asgi_app` / `dispatch` / `copy_assets` / `ui.page_url` / `ui.file_url` / `ui.peaks_url` / `ui.citation_url`. AGENTS.md 5, 7
+- Web components: `<laceleaf-page-viewer>`, `<laceleaf-player>`, and the rest in `ui/ELEMENTS.md`. AGENTS.md 7
+- Logging: `LACELEAF_LOG=quiet` silences progress lines; pass `on_progress=` for `RunProgress` snapshots.

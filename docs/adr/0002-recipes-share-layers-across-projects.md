@@ -1,0 +1,3 @@
+# 2. Recipes with the same declaration share one layer across projects
+
+Projects in one bucket often declare the same Recipe over different files, and the work behind it (OCR, LLM calls) is slow and paid. Recipes with the same declaration and the same upstream layers share one Layer, and each Project adds the Units of its own files to it, so each Unit is computed once. A grouped Recipe (`group_by=`) in a Project that lists its own files gets its own Layer, because its Groups depend on which files the Project holds. The cost is that one Project's Refresh changes what another Project's `reference=` sees when it reads that Recipe, which reruns its Units with `reference changed`.

@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Clips</title>
+<link rel="stylesheet" href="/laceleaf/ui/laceleaf-ui.css">
+<link rel="stylesheet" href="clips.css">
+</head>
+<body>
+<header class="top">
+  <h1>Clips</h1>
+  <span id="status" role="status" aria-live="polite"></span>
+  <a class="button" id="csv" href="clips.csv" download title="Tagged passages and notes of every recording">Download CSV</a>
+</header>
+<main class="layout">
+  <aside class="side">
+    <h2>Recordings</h2>
+    <laceleaf-table id="recordings" key="file" selectable>
+      <template data-part="head"><tr><th>Recording</th><th class="num" title="Passages in the transcript">Passages</th><th class="num" title="Passages with at least one tag">Tagged</th><th class="num">Notes</th></tr></template>
+      <template><tr><td class="file" data-text="file" data-attr="title:file"></td><td class="num" data-text="passages"></td><td class="num" data-text="tagged"></td><td class="num" data-text="notes"></td></tr></template>
+    </laceleaf-table>
+
+    <h2>Passage <span id="now" class="span">none selected</span></h2>
+    <laceleaf-entry id="tag" label="Add a tag to the selected passage" placeholder="Tag (Alt+T), Enter adds"></laceleaf-entry>
+    <laceleaf-table id="tags" key="tag" keys="Delete:remove Backspace:remove">
+      <template data-part="head"><tr><th>Tags on this passage</th><th></th></tr></template>
+      <template><tr><td class="tagtext" data-text="tag"></td><td class="act"><button type="button" data-action="remove" data-attr="aria-label:removeLabel">Remove</button></td></tr></template>
+      <template data-part="empty"><tr><td colspan="2" id="tags-empty">Select a passage to tag it.</td></tr></template>
+    </laceleaf-table>
+
+    <h2>Notes <span id="note-count"></span></h2>
+    <label class="notebox"><span id="note-at" class="span"></span>
+      <textarea id="note" rows="2" aria-label="Note at the playhead" placeholder="Note at the playhead (Alt+N). Enter adds, Shift+Enter starts a new line"></textarea>
+    </label>
+    <laceleaf-table id="notes" key="note_id">
+      <template data-part="head"><tr><th>At</th><th>Note</th></tr></template>
+      <template><tr><td class="time" data-text="at"></td><td class="text" data-text="text"></td></tr></template>
+      <template data-part="empty"><tr><td colspan="2">No notes yet.</td></tr></template>
+    </laceleaf-table>
+  </aside>
+
+  <section class="work">
+    <laceleaf-player id="player" keys id-key="clip_id" label-key="label" title-key="text" band-attrs="tagged"></laceleaf-player>
+    <div class="bar">
+      <laceleaf-filter id="tag-filter" for="list" key="tags" contains choose all="All passages" any="Any tag" label="Show passages with this tag"></laceleaf-filter>
+      <span id="shown" class="muted"></span>
+    </div>
+    <laceleaf-table id="list" key="clip_id" height="100%" selectable>
+      <template data-part="head"><tr><th class="time">Time</th><th>Text</th><th>Tags</th></tr></template>
+      <template><tr><td class="time" data-text="span"></td><td class="text"><span data-text="text"></span><span class="none" data-show="empty">(no words)</span></td><td class="tags"><span class="tag" data-each="tags" data-text="."></span></td></tr></template>
+      <template data-part="empty"><tr><td colspan="3">No passages shown.</td></tr></template>
+    </laceleaf-table>
+    <p class="keys">
+      <kbd>↑</kbd><kbd>↓</kbd> choose a passage · <kbd>Enter</kbd> play it · <kbd>Space</kbd> play/pause ·
+      <kbd>←</kbd><kbd>→</kbd> step · <kbd>Alt+T</kbd> tag · <kbd>Alt+N</kbd> note at the playhead ·
+      <kbd>Delete</kbd> remove the focused tag · <kbd>Esc</kbd> back to the list
+    </p>
+  </section>
+</main>
+<script type="module" src="clips.js"></script>
+</body>
+</html>

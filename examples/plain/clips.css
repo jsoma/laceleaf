@@ -1,0 +1,59 @@
+/* Clips: the passage list fills the work area; tagging and notes sit in the side panel. */
+:root { --tp-lane-height: 84px; --tp-media-width: 240px; }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { margin: 0; height: 100%; }
+body { font: 13px/1.35 var(--laceleaf-font); color: var(--laceleaf-text); background: var(--laceleaf-bg); display: flex; flex-direction: column; }
+h1 { font-size: 15px; margin: 0; }
+h2 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--laceleaf-text-muted); margin: 10px 0 4px; }
+h2 .span, h2 #note-count { text-transform: none; letter-spacing: 0; }
+button, select, textarea { font: inherit; }
+button:not(.tp-marker), select { height: 24px; padding: 0 8px; border: 1px solid var(--laceleaf-border); border-radius: 3px; background: var(--laceleaf-bg); }
+button:not(.tp-marker) { cursor: pointer; }
+a.button { display: inline-flex; align-items: center; height: 24px; padding: 0 8px; border: 1px solid var(--laceleaf-border); border-radius: 3px; color: inherit; text-decoration: none; white-space: nowrap; }
+.span { font: 12px var(--laceleaf-font-mono); }
+.muted { color: var(--laceleaf-text-muted); }
+
+.top { display: flex; align-items: center; gap: 10px; padding: 6px 10px; border-bottom: 1px solid var(--laceleaf-border); background: var(--laceleaf-bg-muted); }
+#status { flex: 1; min-width: 0; color: #6a4b00; min-height: 1em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.layout { flex: 1; display: grid; grid-template-columns: 320px minmax(0, 1fr); min-height: 0; }
+.side { border-right: 1px solid var(--laceleaf-border); padding: 0 8px 8px; overflow: hidden auto; min-width: 0; }
+.work { padding: 8px 10px; min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: 6px; }
+
+.side laceleaf-table { border: 1px solid var(--laceleaf-border); }
+#recordings .tabulator-cell.file { overflow-wrap: anywhere; }
+#recordings .tabulator-cell.num { white-space: nowrap; }
+#recordings .tt-row[aria-selected="true"] .tabulator-cell.file { font-weight: 600; }
+#tag { display: block; margin-bottom: 4px; }
+#tag .te-input { width: 100%; }
+#tags { max-height: 180px; overflow: hidden auto; }
+#tags .tabulator-cell.tagtext { overflow-wrap: anywhere; }
+#tags .tabulator-cell.act { text-align: right; }
+#tags .tabulator-cell button { height: 20px; padding: 0 6px; }
+.notebox { display: block; margin-bottom: 4px; }
+.notebox #note-at { display: block; min-height: 1.2em; color: var(--laceleaf-text-muted); font-size: 12px; }
+#note { display: block; width: 100%; min-height: 40px; max-height: 120px; resize: vertical; padding: 3px 5px; border: 1px solid var(--laceleaf-border); border-radius: 3px; }
+#notes { max-height: 280px; overflow: hidden auto; }
+#notes .tabulator-cell.time, #list .tabulator-cell.time { font: 12px var(--laceleaf-font-mono); white-space: nowrap; }
+#notes .tabulator-cell.text { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.bar { display: flex; gap: 10px; align-items: center; }
+#tag-filter select { max-width: 20em; }
+#list { flex: 1; min-height: 120px; border: 1px solid var(--laceleaf-border); }
+#list .tabulator-cell.text { overflow-wrap: anywhere; }
+#list .tabulator-cell.text .none { color: var(--laceleaf-text-muted); font-style: italic; }
+#list .tabulator-cell.tags { width: 30%; }
+.tag { display: inline-block; max-width: 100%; margin: 1px 4px 1px 0; padding: 0 5px; border-radius: 8px; background: #e3e7ec; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.keys { color: var(--laceleaf-text-muted); font-size: 12px; margin: 0; }
+kbd { font: 12px var(--laceleaf-font-mono); font-size: 11px; border: 1px solid var(--laceleaf-border); border-radius: 3px; padding: 0 3px; background: var(--laceleaf-bg-muted); }
+laceleaf-player .tp-band[data-tagged] { background: #b8dcc0; }
+laceleaf-player .tp-mband[data-tagged] { background: #6fb27f; }
+
+@media (max-width: 1000px) {
+  :root { --tp-media-width: 160px; }
+  .layout { grid-template-columns: 270px minmax(0, 1fr); }
+  .side laceleaf-table .tabulator-col-content, .side laceleaf-table .tabulator-cell { padding: 2px 4px; }
+  #recordings .tabulator-col:nth-child(2), #recordings .tabulator-cell:nth-child(2) { display: none; }
+  #list .tabulator-cell.tags { width: 32%; }
+}

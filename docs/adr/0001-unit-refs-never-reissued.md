@@ -1,0 +1,3 @@
+# 1. Allocated unit refs are never reassigned and carry a version
+
+Citations are stored as Ref strings and are published to other buckets, so a Ref must keep meaning the same content. Every stored Row, File and Result gets its `unit_ref` from a counter that only grows, ending in a Version, and laceleaf never assigns an allocated Ref to different content; restoring an earlier Version brings back that same Ref with that same content. A Group's Ref is computed from its key and its ordered members instead, so the same membership always yields the same Ref. The cost is IDs that cannot be reused and counters that only grow.
