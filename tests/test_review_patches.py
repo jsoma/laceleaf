@@ -230,6 +230,9 @@ def test_a_unit_review_whose_results_changed_since_needs_a_recheck_as_if_made_he
     assert mine.apply_patch(patch)["applied"] == 2
     got = mine.sql("SELECT unit, reviewer, match FROM ex_reviews ORDER BY unit, reviewer").fetchall()
     assert got == [("src:1.0", "alice", "needs_recheck"), ("src:1.0", "soma", "needs_recheck"), ("src:3.0", "alice", "current")]
+    before = mine.sql("SELECT count(*) FROM reviews").fetchone()[0]
+    assert mine.apply_patch(patch) == {"applied": 0, "skipped": 2, "unmatched": [], "conflicts": []}
+    assert mine.sql("SELECT count(*) FROM reviews").fetchone()[0] == before
 
 
 def test_edits_to_tables_this_bucket_lacks_are_reported_not_fatal(tmp_path):
