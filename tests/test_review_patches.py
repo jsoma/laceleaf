@@ -96,3 +96,52 @@ def test_something_that_is_not_a_patch_is_refused(tmp_path, bad):
     with pytest.raises(laceleaf.LaceleafError) as e:
         mine.apply_patch(bad)
     assert e.value.code == "invalid_argument"
+
+
+def _staff(role):
+    def people(row):
+        return [{"name": w, "role": role} for w in row["t"].split()]
+    people.__name__ = f"people_{role}"
+    return people
+
+
+def _rerun_bucket(path, role):
+    b = laceleaf.open(path, create=True)
+    b.add_table("src", [{"id": 1, "t": "ann bob"}, {"id": 2, "t": "cat"}, {"id": 3, "t": ""}], key="id")
+    b.run(_staff(role), over="src", into="ex", columns={"name": str, "role": str})
+    return b
+
+
+def test_a_carried_item_exports_once_after_its_verdict_changes(tmp_path):
+    b = _rerun_bucket(tmp_path / "a.bucket", "staff")
+    b.review("ex", _ref(b, "cat"), "ok", aspect="name", reviewer="alice")
+    b.run(_staff("board"), over="src", into="ex", columns={"name": str, "role": str})
+    b.review("ex", _ref(b, "cat"), "wrong", aspect="name", reviewer="alice")
+    assert [(r["target"], r["verdict"]) for r in b.export_reviews()["reviews"]] == [(_ref(b, "cat"), "wrong")]
+    b.review("ex", _ref(b, "cat"), "retracted", aspect="name", reviewer="alice")
+    assert [r["verdict"] for r in b.export_reviews()["reviews"]] == ["retracted"]
+
+
+def test_reconfirming_a_unit_that_needs_a_recheck_is_applied(tmp_path):
+    mine = _rerun_bucket(tmp_path / "mine.bucket", "staff")
+    mine.review("ex", "src:1.0", "ok", reviewer="alice")
+    mine.run(_staff("board"), over="src", into="ex", columns={"name": str, "role": str})
+    assert mine.sql("SELECT match FROM ex_reviews").fetchall() == [("needs_recheck",)]
+    patch = {"format": "laceleaf-patch@1", "reviews": [{"layer": "ex", "target": "src:1.0", "verdict": "ok", "reviewer": "alice"}]}
+    assert mine.apply_patch(patch)["applied"] == 1
+    assert mine.sql("SELECT match FROM ex_reviews").fetchall() == [("current",)]
+
+
+@pytest.mark.parametrize("entry", [
+    {"layer": "ex", "target": "", "verdict": "ok"},
+    {"layer": "ex", "target": 123, "verdict": "ok"},
+    {"layer": "ex", "target": "src:1.0", "verdict": "fine"},
+    {"layer": "ex", "target": "src:1.0", "verdict": "ok", "reviewed_at": 1766000000000},
+])
+def test_a_malformed_entry_refuses_the_whole_patch_before_writing(tmp_path, entry):
+    mine = _bucket(tmp_path / "mine.bucket")
+    good = {"layer": "ex", "target": _ref(mine, "ann"), "verdict": "ok", "reviewer": "alice"}
+    with pytest.raises(laceleaf.LaceleafError) as e:
+        mine.apply_patch({"format": "laceleaf-patch@1", "reviews": [good, entry]})
+    assert e.value.code == "invalid_argument"
+    assert "reviews" not in mine.names()
