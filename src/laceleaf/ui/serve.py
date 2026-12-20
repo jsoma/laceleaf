@@ -750,12 +750,7 @@ def serve(
     block: bool = False,
     allowed_hosts: Iterable[str] = (),
 ) -> ServedApp:
-    """Serve an HTML app, `/laceleaf/*` routes, and optional background `actions` over `bucket`.
-
-    Requests are answered only when their Host is an IP address, `localhost`, or a name in
-    `allowed_hosts` (for example a tailnet name), so a web page that rebinds its own domain to this
-    server cannot read the bucket.
-    """
+    """Serve an HTML app, `/laceleaf/*` routes, and `actions` over `bucket`, for hosts that are IPs, localhost or `allowed_hosts`."""
     names = [allowed_hosts] if isinstance(allowed_hosts, str) else list(allowed_hosts)
     if not all(isinstance(h, str) and h.strip() for h in names):
         raise LaceleafError("invalid_argument", "allowed_hosts must be non-empty host names")

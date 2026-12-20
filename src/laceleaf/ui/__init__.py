@@ -9,7 +9,6 @@ Serve page images, source files, waveform peaks, citations and UI assets from an
         def do_GET(self):
             if ui.handle_http(self, bucket):   # serves /laceleaf/page, /laceleaf/file, /laceleaf/peaks, /laceleaf/citation, /laceleaf/ui
                 return
-            ...
 
     # URL builders for API JSON payloads:
     #   ui.page_url(hit["unit_ref"], page=hit["page"]) -> "/laceleaf/page/..."
