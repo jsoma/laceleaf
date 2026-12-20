@@ -67,11 +67,14 @@ from .routes import (
     ui_url,
     wsgi_app,
 )
+from .serve import ActionRunner, ServedApp, serve
 
 __all__ = [
+    "ActionRunner",
     "PageViewer",
     "Player",
     "Response",
+    "ServedApp",
     "asgi_app",
     "asset_names",
     "citation_url",
@@ -86,6 +89,7 @@ __all__ = [
     "page_text_url",
     "page_url",
     "peaks_url",
+    "serve",
     "ui_url",
     "wsgi_app",
     "Transcript",

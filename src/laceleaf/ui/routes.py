@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import csv
 import functools
 import hashlib
+import io
 import json
 import math
 import mimetypes
@@ -25,7 +27,7 @@ import duckdb
 
 from .. import offline as offline_mod
 from ..citations import PROTECTED_NAMES, is_internal_name
-from ..core.engine import is_internal_descriptor, parse_relation_name
+from ..core.engine import duckdb_ref, is_internal_descriptor, parse_relation_name
 from ..core.pool import checkout_read_cursor
 from ..core.scan import _NoOpWrite
 from ..errors import LaceleafError
@@ -39,6 +41,7 @@ from ..storage import disk_cache as _cache
 from ..storage import shards as _shards
 from ..storage.graph import WriteSummary
 from ..storage.row_types import _normalize_key
+from . import upload as _upload
 from .map_tiles import map_meta, map_points, map_tile
 
 if TYPE_CHECKING:
@@ -60,8 +63,12 @@ _MAX_QUERY_RESPONSE_BYTES = 8 * 1024 * 1024
 _DEFAULT_QUERY_LIMIT = 500
 _MIN_QUERY_LIMIT = 1
 _MAX_QUERY_LIMIT = 5000
+_DEFAULT_EXPORT_LIMIT = 50_000
+_MIN_EXPORT_LIMIT = 1
+_MAX_EXPORT_LIMIT = 200_000
 _DEFAULT_QUERY_TIMEOUT = 10.0
 _MAX_MUTATION_OPS = 500
+_CSV_FILENAME_BAD_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _REVIEW_REQUEST_KEYS = frozenset({"layer", "target", "verdict", "aspect", "note", "reviewer", "sample"})
 _INT_KEY_TYPES = frozenset({
     "TINYINT",
@@ -1111,13 +1118,17 @@ def _origin_matches_host(origin: str, raw_host: str) -> bool:
     return h_parts is not None and o_parts[1:] == h_parts[1:]
 
 
-def _check_post_csrf(headers: Mapping[str, str] | None) -> Response | None:
+def _check_post_csrf(
+    headers: Mapping[str, str] | None,
+    *,
+    expected_content_type: str = "application/json",
+) -> Response | None:
     raw_ct = _header_get(headers, "content-type") or ""
-    if raw_ct.split(";", 1)[0].strip().lower() != "application/json":
+    if raw_ct.split(";", 1)[0].strip().lower() != expected_content_type:
         return _error_response(
             415,
             "unsupported_media_type",
-            "Content-Type must be application/json",
+            f"Content-Type must be {expected_content_type}",
             extra_headers=(("Cache-Control", "no-store"),),
         )
     sfs = _header_get(headers, "sec-fetch-site")
@@ -1324,6 +1335,191 @@ def _handle_query(
         ),
         body=encoded,
     )
+
+
+def _sanitize_csv_filename(raw: str | None) -> str:
+    if raw is None or not raw.strip():
+        return "export.csv"
+    segments = [seg for seg in re.split(r"[/\\]+", raw) if seg]
+    leaf = segments[-1] if segments else ""
+    cleaned = _CSV_FILENAME_BAD_RE.sub("_", leaf).strip("._-")
+    if not cleaned:
+        cleaned = "export"
+    if cleaned.lower().endswith(".csv"):
+        stem = cleaned[:-4].rstrip("._-") or "export"
+        cleaned = f"{stem[:116]}.csv"
+    else:
+        cleaned = f"{cleaned[:116]}.csv"
+    return cleaned
+
+
+def _format_csv_cell(value: Any, seen: dict[str, Any]) -> str:
+    norm = _json_value(value, False, False, seen)
+    if norm is None:
+        return ""
+    if isinstance(norm, bool):
+        return "true" if norm else "false"
+    if isinstance(norm, (dict, list)):
+        return json.dumps(norm, separators=(",", ":"), ensure_ascii=False, default=str)
+    return str(norm)
+
+
+def _render_csv_response(
+    columns: Sequence[str],
+    rows: Sequence[tuple[Any, ...]],
+    filename: str,
+) -> Response:
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\r\n")
+    writer.writerow(columns)
+    seen: dict[str, Any] = {}
+    for row in rows:
+        writer.writerow([_format_csv_cell(v, seen) for v in row])
+    body = buf.getvalue().encode("utf-8")
+    return Response(
+        status=200,
+        headers=(
+            ("Content-Type", "text/csv; charset=utf-8"),
+            ("Content-Disposition", f'attachment; filename="{filename}"'),
+            ("Content-Length", str(len(body))),
+            ("X-Content-Type-Options", "nosniff"),
+            ("Cache-Control", "no-store"),
+        ),
+        body=body,
+    )
+
+
+def _validate_query_timeout(query_timeout: float) -> tuple[float | None, Response | None]:
+    if (
+        isinstance(query_timeout, bool)
+        or not isinstance(query_timeout, (int, float))
+        or not math.isfinite(query_timeout)
+        or query_timeout <= 0
+    ):
+        return None, _no_store_error(
+            400, "invalid_argument", f"query_timeout must be a positive finite number, not {query_timeout!r}"
+        )
+    return float(query_timeout), None
+
+
+def _table_export_sql(table: str) -> str:
+    parse_relation_name(table)
+    return f"SELECT * FROM {duckdb_ref(table)}"
+
+
+def _resolve_export_query(data: Mapping[str, Any]) -> tuple[str, list[Any] | dict[str, Any] | None]:
+    raw_sql = data.get("sql")
+    raw_table = data.get("table")
+    has_sql = raw_sql is not None
+    has_table = raw_table is not None
+    if has_sql and has_table:
+        raise LaceleafError("invalid_argument", "specify either sql or table, not both")
+    if not has_sql and not has_table:
+        raise LaceleafError("invalid_argument", "sql or table is required")
+    raw_params: list[Any] | dict[str, Any] | None = data.get("params")
+    if has_table:
+        if not isinstance(raw_table, str) or not raw_table.strip():
+            raise LaceleafError("invalid_argument", "table must be a non-empty string")
+        if raw_params is not None:
+            raise LaceleafError("invalid_argument", "params cannot be used with table export")
+        return _table_export_sql(raw_table.strip()), None
+    if not isinstance(raw_sql, str) or not raw_sql.strip():
+        raise LaceleafError("invalid_argument", "sql must be a non-empty string")
+    if raw_params is not None and not isinstance(raw_params, (list, dict)):
+        raise LaceleafError("invalid_argument", "params must be a JSON array, object, or null")
+    return raw_sql, raw_params
+
+
+def _parse_export_sql_or_table(
+    data: Mapping[str, Any],
+) -> tuple[tuple[str, list[Any] | dict[str, Any] | None] | None, Response | None]:
+    try:
+        return _resolve_export_query(data), None
+    except LaceleafError as exc:
+        return None, _no_store_error(400, exc.code, exc.message)
+
+
+def _parse_export_options(data: Mapping[str, Any]) -> tuple[tuple[int, str] | None, Response | None]:
+    raw_limit = data.get("limit", _DEFAULT_EXPORT_LIMIT)
+    if raw_limit is None:
+        limit = _DEFAULT_EXPORT_LIMIT
+    elif type(raw_limit) is not int:
+        return None, _no_store_error(400, "invalid_argument", f"limit must be an integer, not {raw_limit!r}")
+    else:
+        limit = max(_MIN_EXPORT_LIMIT, min(_MAX_EXPORT_LIMIT, raw_limit))
+    raw_filename = data.get("filename")
+    if raw_filename is not None and not isinstance(raw_filename, str):
+        return None, _no_store_error(400, "invalid_argument", f"filename must be a string or null, not {raw_filename!r}")
+    return (limit, _sanitize_csv_filename(raw_filename)), None
+
+
+def _handle_export_post(
+    bucket: Bucket,
+    body: bytes,
+    *,
+    query_timeout: float = _DEFAULT_QUERY_TIMEOUT,
+) -> Response:
+    timeout_s, timeout_err = _validate_query_timeout(query_timeout)
+    if timeout_err is not None:
+        return timeout_err
+    assert timeout_s is not None
+    data, err = _parse_json_body(body)
+    if err is not None:
+        return err
+    assert data is not None
+    target, target_err = _parse_export_sql_or_table(data)
+    if target_err is not None:
+        return target_err
+    assert target is not None
+    opts, opt_err = _parse_export_options(data)
+    if opt_err is not None:
+        return opt_err
+    assert opts is not None
+    sql_text, raw_params = target
+    limit, filename = opts
+    result, exec_err = _execute_offline_select(bucket, sql_text, raw_params, limit, timeout_s)
+    if exec_err is not None:
+        return exec_err
+    assert result is not None
+    columns, fetched, _ = result
+    return _render_csv_response(columns, fetched[:limit], filename)
+
+
+def _handle_export_get(
+    bucket: Bucket,
+    qs: Mapping[str, list[str]],
+    *,
+    query_timeout: float = _DEFAULT_QUERY_TIMEOUT,
+) -> Response:
+    timeout_s, timeout_err = _validate_query_timeout(query_timeout)
+    if timeout_err is not None:
+        return timeout_err
+    assert timeout_s is not None
+    table = (_query_one(qs, "table") or "").strip()
+    if not table:
+        return _no_store_error(400, "invalid_argument", "table query parameter is required")
+    try:
+        sql_text = _table_export_sql(table)
+        limit = _parse_int_param(qs, "limit", default=_DEFAULT_EXPORT_LIMIT, low=_MIN_EXPORT_LIMIT, high=_MAX_EXPORT_LIMIT)
+        assert limit is not None
+    except LaceleafError as exc:
+        return _no_store_error(400, exc.code, exc.message)
+    filename = _sanitize_csv_filename(_query_one(qs, "filename"))
+    result, exec_err = _execute_offline_select(bucket, sql_text, None, limit, timeout_s)
+    if exec_err is not None:
+        return exec_err
+    assert result is not None
+    columns, fetched, _ = result
+    return _render_csv_response(columns, fetched[:limit], filename)
+
+
+def _handle_upload(bucket: Bucket, headers: Mapping[str, str] | None, body: bytes) -> Response:
+    raw_ct = _header_get(headers, "content-type") or ""
+    try:
+        payload = _upload.ingest_upload(bucket, raw_ct, body)
+    except (sqlite3.OperationalError, LaceleafError) as exc:
+        return _map_table_write_error(exc)
+    return _json_response(200, payload, extra_headers=(("Cache-Control", "no-store"),))
 
 
 def _is_forbidden_table_name(name: str) -> bool:
@@ -1764,6 +1960,31 @@ def _strip_prefix(path: str, prefix: str) -> str | None:
     return None
 
 
+def _dispatch_export_or_upload(
+    bucket: Bucket,
+    verb: str,
+    route: str,
+    headers: Mapping[str, str] | None,
+    body: bytes,
+    *,
+    query_timeout: float,
+    allow_upload: bool,
+) -> Response | None:
+    if route == "export":
+        if verb == "POST":
+            return _check_post_csrf(headers) or _handle_export_post(bucket, body, query_timeout=query_timeout)
+        return None if verb in ("GET", "HEAD") else _method_not_allowed(verb, "GET, HEAD, POST")
+    if route == "upload":
+        if verb != "POST":
+            return _for_method(_method_not_allowed(verb, "POST"), verb)
+        if not allow_upload:
+            return _no_store_error(403, "forbidden", "uploads are not enabled on this host")
+        return _check_post_csrf(headers, expected_content_type="multipart/form-data") or _handle_upload(
+            bucket, headers, body
+        )
+    return None
+
+
 def _dispatch_post_route(
     bucket: Bucket,
     verb: str,
@@ -1775,7 +1996,12 @@ def _dispatch_post_route(
     *,
     path_is_decoded: bool,
     query_timeout: float,
+    allow_upload: bool,
 ) -> Response | None:
+    if not sep and route in ("export", "upload"):
+        return _dispatch_export_or_upload(
+            bucket, verb, route, headers, body, query_timeout=query_timeout, allow_upload=allow_upload
+        )
     action: Callable[[], Response] | None = None
     if route == "query" and not sep:
         action = functools.partial(_handle_query, bucket, body, query_timeout=query_timeout)
@@ -1804,6 +2030,7 @@ def _dispatch_get_route(
     headers: Mapping[str, str] | None,
     *,
     path_is_decoded: bool,
+    query_timeout: float,
 ) -> Response:
     if sep:
         ref = rest if path_is_decoded else unquote(rest)
@@ -1823,6 +2050,7 @@ def _dispatch_get_route(
             "citations": lambda: _handle_citations(bucket, qs.get("ref", [])),
             "citation": lambda: _handle_citation(bucket, _query_one(qs, "ref") or "", qs),
             "crop": lambda: _handle_crop(bucket, qs, headers),
+            "export": lambda: _handle_export_get(bucket, qs, query_timeout=query_timeout),
         }
         fn = plain_handlers.get(route)
     return fn() if fn is not None else _error_response(404, "not_found", f"unknown route: {path}")
@@ -1839,6 +2067,7 @@ def dispatch(
     prefix: str = "/laceleaf",
     path_is_decoded: bool = False,
     query_timeout: float = _DEFAULT_QUERY_TIMEOUT,
+    allow_upload: bool = False,
 ) -> Response | None:
     """Route a Laceleaf UI request. Returns `None` if `path` does not match `prefix`."""
     if not path_is_decoded and not query and "?" in path:
@@ -1849,14 +2078,34 @@ def dispatch(
     verb = method.upper()
     route, sep, rest = rel.partition("/")
     post_resp = _dispatch_post_route(
-        bucket, verb, route, sep, rest, headers, body, path_is_decoded=path_is_decoded, query_timeout=query_timeout
+        bucket,
+        verb,
+        route,
+        sep,
+        rest,
+        headers,
+        body,
+        path_is_decoded=path_is_decoded,
+        query_timeout=query_timeout,
+        allow_upload=allow_upload,
     )
     if post_resp is not None:
         return post_resp
     if verb not in ("GET", "HEAD"):
         return _method_not_allowed(verb, "GET, HEAD")
     qs = parse_qs(query, keep_blank_values=True)
-    resp = _dispatch_get_route(bucket, verb, route, sep, rest, path, qs, headers, path_is_decoded=path_is_decoded)
+    resp = _dispatch_get_route(
+        bucket,
+        verb,
+        route,
+        sep,
+        rest,
+        path,
+        qs,
+        headers,
+        path_is_decoded=path_is_decoded,
+        query_timeout=query_timeout,
+    )
     return _for_method(resp, verb)
 
 
@@ -1962,6 +2211,7 @@ def handle_http(
     *,
     prefix: str = "/laceleaf",
     query_timeout: float = _DEFAULT_QUERY_TIMEOUT,
+    allow_upload: bool = False,
 ) -> bool:
     """Handle a `BaseHTTPRequestHandler` request if its path matches `prefix`."""
     parts = urlsplit(handler.path)
@@ -1979,6 +2229,7 @@ def handle_http(
             body=body,
             prefix=prefix,
             query_timeout=query_timeout,
+            allow_upload=allow_upload,
         )
     if resp is None:
         return False
@@ -2037,6 +2288,7 @@ def wsgi_app(
     prefix: str = "/laceleaf",
     fallback: WSGIApp | None = None,
     query_timeout: float = _DEFAULT_QUERY_TIMEOUT,
+    allow_upload: bool = False,
 ) -> WSGIApp:
     """Return a WSGI 1.0 callable serving Laceleaf routes under `prefix`."""
 
@@ -2063,6 +2315,7 @@ def wsgi_app(
                 prefix=prefix,
                 path_is_decoded=True,
                 query_timeout=query_timeout,
+                allow_upload=allow_upload,
             )
         assert resp_opt is not None
         start_response(f"{resp_opt.status} {_status_phrase(resp_opt.status)}", list(resp_opt.headers))
@@ -2178,6 +2431,7 @@ def asgi_app(
     prefix: str = "/laceleaf",
     fallback: ASGIApp | None = None,
     query_timeout: float = _DEFAULT_QUERY_TIMEOUT,
+    allow_upload: bool = False,
 ) -> ASGIApp:
     """Return an ASGI 3.0 callable serving Laceleaf routes under `prefix`."""
 
@@ -2217,6 +2471,7 @@ def asgi_app(
                     prefix=prefix,
                     path_is_decoded=path_is_decoded,
                     query_timeout=query_timeout,
+                    allow_upload=allow_upload,
                 )
         assert resp is not None
         await _send_asgi_response(resp, receive, send)

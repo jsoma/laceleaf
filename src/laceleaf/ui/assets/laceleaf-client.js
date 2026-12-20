@@ -40,8 +40,10 @@ import {
 const DUCKDB_URL = "https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.32.0/+esm";
 const PDFJS_URL = "https://cdn.jsdelivr.net/npm/pdfjs-dist@6.2.108/build/pdf.min.mjs";
 const DEFAULT_LIMIT = 500;
+const DEFAULT_EXPORT_LIMIT = 50000;
 const WATCH_MS = 1500;
 const IMAGE_EXT = /\.(png|jpe?g|gif|webp|bmp|svg|avif|tiff?)$/i;
+const SQL_START_RE = /^(select|with|values|table|from)\b/i;
 
 function baseUrl(source) {
   const here = typeof document !== "undefined" ? document.baseURI : undefined;
@@ -78,6 +80,73 @@ function splitPage(unitRef) {
   return m ? { fileRef: `${m[1]}.${m[3]}`, page: Number(m[2]) } : { fileRef: unitRef, page: null };
 }
 
+function csvCell(value) {
+  if (value === null || value === undefined) return "";
+  const text = typeof value === "object" ? JSON.stringify(value) : String(value);
+  return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+}
+
+/** Format `{columns, rows}` (array rows or keyed object rows) as RFC-4180 CSV text. */
+export function rowsToCsv(columns, rows) {
+  const cols = Array.isArray(columns) ? columns : [];
+  const lines = [cols.map(csvCell).join(",")];
+  for (const row of rows || []) {
+    const cells = Array.isArray(row)
+      ? row.map(csvCell)
+      : cols.map((col) => csvCell(row?.[col]));
+    lines.push(cells.join(","));
+  }
+  return `${lines.join("\r\n")}\r\n`;
+}
+
+function ensureCsvFilename(filename) {
+  const base = String(filename || "export.csv").trim() || "export.csv";
+  return /\.csv$/i.test(base) ? base : `${base}.csv`;
+}
+
+function parseCsvTarget(sqlOrTable, table) {
+  if (typeof table === "string" && table.trim()) {
+    return { tableName: table.trim(), sql: null };
+  }
+  const trimmed = typeof sqlOrTable === "string" ? sqlOrTable.trim() : "";
+  if (!trimmed) {
+    throw new Error("downloadCsv requires a SQL query or table name");
+  }
+  const isSql = /\s/.test(trimmed) || SQL_START_RE.test(trimmed) || trimmed.startsWith("(");
+  return isSql ? { tableName: null, sql: trimmed } : { tableName: trimmed, sql: null };
+}
+
+function triggerCsvDownload(csv, filename) {
+  if (typeof document === "undefined" || typeof Blob === "undefined" || typeof URL?.createObjectURL !== "function") {
+    return;
+  }
+  const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+  const href = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = href;
+  link.download = filename;
+  link.style.display = "none";
+  (document.body || document.documentElement)?.appendChild(link);
+  try {
+    link.click();
+  } finally {
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(href), 0);
+  }
+}
+
+function sleep(ms, signal) {
+  return new Promise((resolve) => {
+    if (signal?.aborted) { resolve(); return; }
+    const onAbort = () => { clearTimeout(timer); resolve(); };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, Math.max(0, ms));
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 function liveClient(base) {
   const prefix = base.href.replace(/\/+$/, "");
   const post = (path, payload) => fetch(`${prefix}/${path}`, {
@@ -88,8 +157,114 @@ function liveClient(base) {
   });
   return {
     kind: "live",
+    mode: "live",
+    readonly: false,
     async query(sql, params = null, { limit = DEFAULT_LIMIT } = {}) {
       return jsonOrThrow(await post("query", JSON.stringify({ sql, params, limit })));
+    },
+    async downloadCsv(sqlOrTable, { params = null, limit = DEFAULT_EXPORT_LIMIT, filename = "export.csv", table = null } = {}) {
+      const target = parseCsvTarget(sqlOrTable, table);
+      const body = target.tableName
+        ? { table: target.tableName, limit, filename }
+        : { sql: target.sql, params, limit, filename };
+      const res = await post("export", JSON.stringify(body));
+      if (!res.ok) throw await failure(res);
+      const csv = await res.text();
+      const cd = res.headers.get("Content-Disposition") || "";
+      const m = /filename="([^"]+)"/i.exec(cd);
+      const outName = m ? m[1] : ensureCsvFilename(filename);
+      triggerCsvDownload(csv, outName);
+      return { csv, filename: outName };
+    },
+    async upload(relation, files, { replace = false } = {}) {
+      const form = new FormData();
+      if (relation != null && String(relation).trim() !== "") {
+        form.append("relation", String(relation));
+      }
+      if (replace) {
+        form.append("replace", "true");
+      }
+      const list = files && typeof files[Symbol.iterator] === "function" && !(files instanceof Blob)
+        ? Array.from(files)
+        : (files ? [files] : []);
+      for (const item of list) {
+        if (typeof File !== "undefined" && item instanceof File) {
+          form.append("files", item, item.name);
+        } else if (typeof Blob !== "undefined" && item instanceof Blob) {
+          form.append("files", item, item.name || "upload.bin");
+        } else if (item && typeof Blob !== "undefined" && item.blob instanceof Blob) {
+          form.append("files", item.blob, item.name || "upload.bin");
+        }
+      }
+      const res = await fetch(`${prefix}/upload`, {
+        method: "POST",
+        headers: { "X-Requested-With": "laceleaf-client" },
+        body: form,
+        credentials: "same-origin",
+      });
+      return jsonOrThrow(res);
+    },
+    async actions() {
+      return jsonOrThrow(await fetch(`${prefix}/actions`, { cache: "no-store", credentials: "same-origin" }));
+    },
+    async startAction(name, params = {}) {
+      return jsonOrThrow(await post(`actions/${encodeURIComponent(name)}`, JSON.stringify(params ?? {})));
+    },
+    async job(jobId) {
+      return jsonOrThrow(await fetch(`${prefix}/jobs/${encodeURIComponent(jobId)}`, {
+        cache: "no-store",
+        credentials: "same-origin",
+      }));
+    },
+    async cancelJob(jobId) {
+      return jsonOrThrow(await post(`jobs/${encodeURIComponent(jobId)}/cancel`, "{}"));
+    },
+    async runAction(name, params = {}, { onProgress, pollMs = 150, signal } = {}) {
+      if (signal?.aborted) {
+        const err = new Error(`action ${name} was cancelled`);
+        err.code = "cancelled";
+        throw err;
+      }
+      let current = await this.startAction(name, params);
+      const jobId = current.job_id;
+      let lastKey = null;
+      const emit = (jobState) => {
+        if (typeof onProgress !== "function" || jobState.progress == null) return;
+        const key = JSON.stringify(jobState.progress);
+        if (key !== lastKey) {
+          lastKey = key;
+          onProgress(jobState.progress, jobState);
+        }
+      };
+      const onAbort = () => { this.cancelJob(jobId).catch(() => {}); };
+      if (signal) {
+        if (signal.aborted) onAbort();
+        else signal.addEventListener("abort", onAbort, { once: true });
+      }
+      try {
+        emit(current);
+        while (current.status === "queued" || current.status === "running") {
+          await sleep(pollMs, signal);
+          current = await this.job(jobId);
+          emit(current);
+        }
+      } finally {
+        signal?.removeEventListener("abort", onAbort);
+      }
+      if (current.status === "done") return current.result;
+      if (current.status === "cancelled") {
+        const err = new Error(`action ${name} was cancelled`);
+        err.code = "cancelled";
+        err.job = current;
+        throw err;
+      }
+      const msg = typeof current.error === "string"
+        ? current.error
+        : (current.error?.message || `action ${name} failed`);
+      const err = new Error(msg);
+      err.code = "action_error";
+      err.job = current;
+      throw err;
     },
     async save(table, rows, { key, partial, deleteKeys, expectedUnitRefs } = {}) {
       const payload = JSON.stringify({
@@ -545,6 +720,8 @@ async function publishedClient(base, manifest, options, manifestId = null) {
 
   const client = {
     kind: "published",
+    mode: "published",
+    readonly: true,
     localDrafts,
     edition: manifest,
     editionId,
@@ -552,6 +729,15 @@ async function publishedClient(base, manifest, options, manifestId = null) {
     async query(sql, params = null, { limit = DEFAULT_LIMIT } = {}) {
       const { columns, rows } = await run(sql, params, limit + 1);
       return { columns, rows: rows.slice(0, limit), truncated: rows.length > limit };
+    },
+    async downloadCsv(sqlOrTable, { params = null, limit = DEFAULT_EXPORT_LIMIT, filename = "export.csv", table = null } = {}) {
+      const target = parseCsvTarget(sqlOrTable, table);
+      const sql = target.tableName ? `SELECT * FROM ${sqlRef(target.tableName)}` : target.sql;
+      const { columns, rows } = await this.query(sql, target.tableName ? null : params, { limit });
+      const csv = rowsToCsv(columns, rows);
+      const outName = ensureCsvFilename(filename);
+      triggerCsvDownload(csv, outName);
+      return { csv, filename: outName };
     },
     async save() {
       throw readOnlyError("save");
