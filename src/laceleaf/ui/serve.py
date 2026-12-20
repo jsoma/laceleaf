@@ -6,12 +6,13 @@ import dataclasses
 import datetime
 import http.server
 import inspect
+import ipaddress
 import math
 import mimetypes
 import threading
 import uuid
 import webbrowser
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlsplit
@@ -21,6 +22,7 @@ from ..pipeline.calls import RunProgress
 from .routes import (
     Response,
     _check_post_csrf,
+    _error_response,
     _for_method,
     _http_headers,
     _json_response,
@@ -590,6 +592,7 @@ def _make_request_handler(
     *,
     prefix: str,
     allow_upload: bool,
+    allowed_hosts: frozenset[str] = frozenset(),
 ) -> type[http.server.BaseHTTPRequestHandler]:
     class _Handler(http.server.BaseHTTPRequestHandler):
         def _send_response(self, resp: Response, *, close_conn: bool = False) -> None:
@@ -609,6 +612,17 @@ def _make_request_handler(
             parts = urlsplit(self.path)
             verb = self.command.upper()
             headers = _http_headers(self)
+            name = _host_name(headers.get("host"))
+            if name is None or not _host_allowed(name, allowed_hosts):
+                shown = headers.get("host") or "(missing)"
+                resp = _error_response(
+                    403,
+                    "forbidden",
+                    f"Host {shown!r} is not allowed; pass allowed_hosts=[...] to ui.serve() to permit a host name",
+                    extra_headers=(("Cache-Control", "no-store"),),
+                )
+                self._send_response(_for_method(resp, verb), close_conn=True)
+                return
             body, body_err, close_conn = _read_http_post_body(self, headers) if verb == "POST" else (b"", None, False)
             if body_err is not None:
                 self._send_response(body_err, close_conn=close_conn)
@@ -648,6 +662,32 @@ def _make_request_handler(
             pass
 
     return _Handler
+
+
+
+def _host_name(raw: str | None) -> str | None:
+    """Return the lowercased name from a Host header, or None when it is missing, repeated, or malformed."""
+    value = (raw or "").strip()
+    if not value or any(c in value for c in ",/@\\?#") or any(c.isspace() for c in value):
+        return None
+    try:
+        parts = urlsplit(f"//{value}")
+        _ = parts.port
+    except ValueError:
+        return None
+    name = (parts.hostname or "").rstrip(".")
+    return name or None
+
+
+def _host_allowed(name: str, allowed: frozenset[str]) -> bool:
+    # A DNS-rebinding page reaches us under its own domain name, never an IP literal.
+    if name == "localhost" or name in allowed:
+        return True
+    try:
+        ipaddress.ip_address(name)
+    except ValueError:
+        return False
+    return True
 
 
 class ServedApp:
@@ -708,11 +748,23 @@ def serve(
     allow_upload: bool = True,
     open_browser: bool = False,
     block: bool = False,
+    allowed_hosts: Iterable[str] = (),
 ) -> ServedApp:
-    """Serve an HTML app, `/laceleaf/*` routes, and optional background `actions` over `bucket`."""
+    """Serve an HTML app, `/laceleaf/*` routes, and optional background `actions` over `bucket`.
+
+    Requests are answered only when their Host is an IP address, `localhost`, or a name in
+    `allowed_hosts` (for example a tailnet name), so a web page that rebinds its own domain to this
+    server cannot read the bucket.
+    """
+    names = [allowed_hosts] if isinstance(allowed_hosts, str) else list(allowed_hosts)
+    if not all(isinstance(h, str) and h.strip() for h in names):
+        raise LaceleafError("invalid_argument", "allowed_hosts must be non-empty host names")
+    hosts = frozenset(h.strip().lower().rstrip(".") for h in names)
     source = _resolve_app_source(app)
     runner = ActionRunner(bucket, actions)
-    handler_cls = _make_request_handler(bucket, source, runner, prefix=prefix, allow_upload=allow_upload)
+    handler_cls = _make_request_handler(
+        bucket, source, runner, prefix=prefix, allow_upload=allow_upload, allowed_hosts=hosts
+    )
     server = _QuietThreadingHTTPServer((host, port), handler_cls)
     bound_host = str(server.server_address[0])
     bound_port = int(server.server_address[1])

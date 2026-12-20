@@ -1061,3 +1061,49 @@ def test_upload_boundary_prefix_mixed_eol_and_long_emoji_filename(tmp_path: Path
     assert b.file_path("files", "tricky.bin").read_bytes() == tricky_bytes
     assert b.file_path("files", stored_emoji_name).read_bytes() == b"emoji-payload"
     b.close()
+
+
+def _raw_status(srv: Any, request: bytes) -> tuple[int, bytes]:
+    with socket.create_connection((srv.host, srv.port), timeout=5) as sock:
+        sock.sendall(request)
+        data = b""
+        while chunk := sock.recv(65536):
+            data += chunk
+    head, _, body = data.partition(b"\r\n\r\n")
+    return int(head.split(b" ", 2)[1]), body
+
+
+def test_serve_refuses_foreign_host_names_dns_rebinding(tmp_path: Path) -> None:
+    b = laceleaf.open(tmp_path / "b.bucket", create=True)
+    b.add_table("secrets", [{"id": 1, "note": "source name"}], key="id")
+    query = json.dumps({"sql": "SELECT note FROM secrets"}).encode()
+
+    def post(host: str) -> bytes:
+        return (
+            f"POST /laceleaf/query HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\n"
+            f"Sec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\n"
+            f"Content-Length: {len(query)}\r\nConnection: close\r\n\r\n"
+        ).encode() + query
+
+    def get(path: str, host: str | None) -> bytes:
+        line = f"Host: {host}\r\n" if host is not None else ""
+        return f"GET {path} HTTP/1.1\r\n{line}Connection: close\r\n\r\n".encode()
+
+    with serve(b, "<html><body>app</body></html>", allowed_hosts=["Desk.Example.ts.net"]) as srv:
+        port = srv.port
+        for host in (f"evil.example:{port}", f"localhost.evil.example:{port}"):
+            status, body = _raw_status(srv, post(host))
+            assert status == 403 and b"source name" not in body, host
+            assert _raw_status(srv, get("/laceleaf/export?table=secrets", host))[0] == 403
+            assert _raw_status(srv, get("/", host))[0] == 403
+        assert _raw_status(srv, get("/", None))[0] == 403
+        assert _raw_status(srv, get("/", f"127.0.0.1:{port}, evil.example"))[0] == 403
+        assert _raw_status(srv, get("/", "127.0.0.1:notaport"))[0] == 403
+
+        for host in (f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}", "100.95.44.115", f"desk.example.ts.net:{port}"):
+            status, body = _raw_status(srv, post(host))
+            assert status == 200 and b"source name" in body, host
+            assert _raw_status(srv, get("/", host))[0] == 200, host
+
+    with pytest.raises(laceleaf.LaceleafError):
+        serve(b, "<html></html>", allowed_hosts=[""])
