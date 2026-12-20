@@ -1514,7 +1514,8 @@ class Bucket:
         Returns `{"applied", "skipped", "unmatched", "conflicts"}`. An edited key is written only while its row is
         still the one the editor saw; otherwise it is listed in `conflicts` with the current and proposed rows. A unit
         review whose results have changed since it was made is recorded as `needs_recheck`. Edits and verdicts this bucket already
-        holds are skipped, and tables or targets it does not have are listed in `unmatched` with the reason.
+        holds are skipped; an edit to a table this bucket lacks creates it, as a live save would, and review targets
+        it does not have are listed in `unmatched` with the reason.
         Disagreements between reviewers show as `outcome = 'disputed'` in `<layer>_reviews`. `dry_run=True` reports
         the same counts without writing.
         """

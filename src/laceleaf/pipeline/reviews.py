@@ -174,8 +174,8 @@ def review(
     ):
         raise LaceleafError("invalid_argument", f"{unit!r} is not in the review sample {sample!r} of {layer!r}")
     state, results_sig, made_by, fn, run_sig = status
-    if seen_results_sig is not None and not item:
-        results_sig = seen_results_sig
+    if seen_results_sig is not None and not item and seen_results_sig != results_sig:
+        results_sig, seen = seen_results_sig, None  # judged elsewhere, on results this bucket no longer holds
     row = {
         "layer": layer, "unit": unit, "item": item,
         "item_group": _item_group(b, names, layer, str(unit), item, aspect, reviewer), "aspect": aspect, "verdict": verdict, "note": note,
@@ -398,7 +398,8 @@ def check(b: Bucket, layer: str, preview: Preview, units: list[str]) -> list[dic
                     f"SELECT CAST(to_json(coalesce(list_sort(list({_canon('j')})), [])) AS VARCHAR) FROM l WHERE input_unit_ref = ?",
                     [unit],
                 ).fetchone()
-                same = (str(got[0]) if got and got[0] is not None else "[]") == seen
+                baseline = seen if seen is not None else _unit_output(b, layer, unit)
+                same = (str(got[0]) if got and got[0] is not None else "[]") == baseline
             else:
                 con.execute("DELETE FROM r")
                 con.execute("INSERT INTO r VALUES (?, ?, ?, ?, ?)", [unit, seen_key, unit_rows, row_copies, seen_row])
@@ -605,11 +606,11 @@ def _apply_edit(b: Bucket, e: Mapping[str, Any], *, dry_run: bool) -> tuple[int,
     try:
         with b.core.transaction() as tx:
             desc = tx.relations.get(table)
-            if desc is None or desc.policy != "keyed" or desc.meta.get("internal"):
-                raise LaceleafError("not_found", f"this bucket has no keyed table named {table!r}")
-            if tuple(desc.keys) != key:
+            if desc is not None and (desc.policy != "keyed" or desc.meta.get("internal")):
+                raise LaceleafError("not_found", f"{table!r} in this bucket is not a keyed table")
+            if desc is not None and tuple(desc.keys) != key:
                 raise LaceleafError("invalid_argument", f"{table!r} is keyed by {list(desc.keys)}, not {list(key)}")
-            schema = dict(desc.schema)
+            schema = dict(desc.schema) if desc is not None else {}
             n = len(key)
             expected = _parse_expected_unit_refs(e["expected_unit_refs"], key, schema, e["rows"]) or {}
             expected = {_normalize_key(k, n): v for k, v in expected.items()}
@@ -619,8 +620,8 @@ def _apply_edit(b: Bucket, e: Mapping[str, Any], *, dry_run: bool) -> tuple[int,
             missing = [list(k) for k in touched if k not in expected]
             if missing:
                 raise LaceleafError("invalid_argument", f"expected_unit_refs has no entry for key(s) {missing} of {table!r}")
-            state = b.core._current_key_state(desc)
-            current = b.core._current_rows_for_keys(desc, [k for k in touched if k in state])
+            state = b.core._current_key_state(desc) if desc is not None else {}
+            current = b.core._current_rows_for_keys(desc, [k for k in touched if k in state]) if desc is not None else {}
             split = _split_keys(e, touched, upserts, expected, state, current, [c for c in schema if c not in key])
             skipped, conflicts = split.skipped, split.conflicts
             applied = len(split.rows) + len(split.deletes)
@@ -630,7 +631,7 @@ def _apply_edit(b: Bucket, e: Mapping[str, Any], *, dry_run: bool) -> tuple[int,
             if clean_rows:
                 b.core.write_keyed(table, clean_rows, keys=key, mode="append", delete_keys=clean_deletes or None,
                                    partial=e["partial"], expected_unit_refs=clean_expected, _transaction=tx)
-            else:
+            elif desc is not None:
                 b.core.delete_rows(table, keys=clean_deletes, expected_unit_refs=clean_expected, _transaction=tx)
     except _NoOpWrite:
         pass
