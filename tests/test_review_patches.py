@@ -1,4 +1,4 @@
-"""Review patches: export one bucket's verdicts as laceleaf-patch@1 and replay them into another."""
+"""Review patches: export one bucket's verdicts and table edits as laceleaf-patch@2 and replay them into another."""
 
 import json
 
@@ -28,13 +28,13 @@ def test_a_peers_patch_lands_beside_my_verdicts_and_disagreement_is_disputed(tmp
     alice.review("ex", _ref(alice, "ann"), "correct", reviewer="alice")
     alice.review("ex", "src:3.0", "correct", reviewer="alice")
     patch = alice.export_reviews(reviewer="alice")
-    assert patch["format"] == "laceleaf-patch@1"
+    assert patch["format"] == "laceleaf-patch@2"
     assert {(r["target"], r["verdict"]) for r in patch["reviews"]} == {
         (_ref(alice, "cat"), "incorrect"), (_ref(alice, "ann"), "correct"), ("src:3.0", "correct")}
 
     mine = _bucket(tmp_path / "mine.bucket")
     mine.review("ex", _ref(mine, "cat"), "correct", reviewer="soma")
-    assert mine.apply_patch(json.loads(json.dumps(patch))) == {"applied": 3, "skipped": 0, "unmatched": []}
+    assert mine.apply_patch(json.loads(json.dumps(patch))) == {"applied": 3, "skipped": 0, "unmatched": [], "conflicts": []}
     outcome = dict(mine.sql("SELECT reviewer, outcome FROM ex_reviews WHERE unit = 'src:2.0'").fetchall())
     assert outcome == {"soma": "disputed", "alice": "disputed"}
     note = mine.sql("SELECT note FROM ex_reviews WHERE reviewer = 'alice' AND unit = 'src:2.0'").fetchone()[0]
@@ -48,7 +48,7 @@ def test_applying_the_same_patch_again_changes_nothing(tmp_path):
     mine = _bucket(tmp_path / "mine.bucket")
     assert mine.apply_patch(patch)["applied"] == 1
     before = mine.sql("SELECT count(*) FROM reviews").fetchone()[0]
-    assert mine.apply_patch(patch) == {"applied": 0, "skipped": 1, "unmatched": []}
+    assert mine.apply_patch(patch) == {"applied": 0, "skipped": 1, "unmatched": [], "conflicts": []}
     assert mine.sql("SELECT count(*) FROM reviews").fetchone()[0] == before
 
 
@@ -81,7 +81,7 @@ def test_a_patch_file_round_trips_and_keeps_when_each_review_was_made(tmp_path):
 
 def test_targets_this_bucket_lacks_are_reported_not_fatal(tmp_path):
     mine = _bucket(tmp_path / "mine.bucket")
-    patch = {"format": "laceleaf-patch@1", "reviewer": "alice", "reviews": [
+    patch = {"format": "laceleaf-patch@2", "reviewer": "alice", "reviews": [
         {"layer": "ex", "target": "src:99.0", "verdict": "correct"},
         {"layer": "ex", "target": _ref(mine, "ann"), "verdict": "correct"},
     ]}
@@ -90,7 +90,7 @@ def test_targets_this_bucket_lacks_are_reported_not_fatal(tmp_path):
     assert [(u["target"], u["reviewer"]) for u in result["unmatched"]] == [("src:99.0", "alice")]
 
 
-@pytest.mark.parametrize("bad", [{}, {"format": "other", "reviews": []}, {"format": "laceleaf-patch@1"}])
+@pytest.mark.parametrize("bad", [{}, {"format": "other", "reviews": []}, {"format": "laceleaf-patch@2"}])
 def test_something_that_is_not_a_patch_is_refused(tmp_path, bad):
     mine = _bucket(tmp_path / "mine.bucket")
     with pytest.raises(laceleaf.LaceleafError) as e:
@@ -127,7 +127,7 @@ def test_reconfirming_a_unit_that_needs_a_recheck_is_applied(tmp_path):
     mine.review("ex", "src:1.0", "correct", reviewer="alice")
     mine.run(_staff("board"), over="src", into="ex", columns={"name": str, "role": str})
     assert mine.sql("SELECT match FROM ex_reviews").fetchall() == [("needs_recheck",)]
-    patch = {"format": "laceleaf-patch@1", "reviews": [{"layer": "ex", "target": "src:1.0", "verdict": "correct", "reviewer": "alice"}]}
+    patch = {"format": "laceleaf-patch@2", "reviews": [{"layer": "ex", "target": "src:1.0", "verdict": "correct", "reviewer": "alice"}]}
     assert mine.apply_patch(patch)["applied"] == 1
     assert mine.sql("SELECT match FROM ex_reviews").fetchall() == [("current",)]
 
@@ -146,6 +146,108 @@ def test_a_malformed_entry_refuses_the_whole_patch_before_writing(tmp_path, entr
     mine = _bucket(tmp_path / "mine.bucket")
     good = {"layer": "ex", "target": _ref(mine, "ann"), "verdict": "correct", "reviewer": "alice"}
     with pytest.raises(laceleaf.LaceleafError) as e:
-        mine.apply_patch({"format": "laceleaf-patch@1", "reviews": [good, entry]})
+        mine.apply_patch({"format": "laceleaf-patch@2", "reviews": [good, entry]})
     assert e.value.code == "invalid_argument"
     assert "reviews" not in mine.names()
+
+
+def _people_table(b):
+    b.add_table("people", [{"id": "p1", "name": "Ann"}, {"id": "p2", "name": "Bo"}], key="id")
+    return {r["id"]: r["unit_ref"] for r in b["people"].rows()}
+
+
+def _edit(rows=(), delete_keys=(), expected=(), partial=False, table="people", key=("id",)):
+    return {"table": table, "key": list(key), "rows": list(rows), "partial": partial, "delete_keys": list(delete_keys),
+            "expected_unit_refs": [list(p) for p in expected], "reviewer": "sam", "edited_at": "2026-12-20T12:00:00Z"}
+
+
+def _patch(edits=(), reviews=()):
+    return {"format": "laceleaf-patch@2", "reviewer": "sam", "edits": list(edits), "reviews": list(reviews)}
+
+
+def test_table_edits_insert_change_and_delete_and_applying_again_changes_nothing(tmp_path):
+    b = _bucket(tmp_path / "b.bucket")
+    refs = _people_table(b)
+    b.add_table("labels", [{"page": 7, "code": "old", "label": "old"}], key=["page", "code"])
+    patch = _patch([
+        _edit([{"id": "p1", "name": "Ann Lee"}, {"id": "p3", "name": "Cy"}], ["p2"],
+              [("p1", refs["p1"]), ("p3", None), ("p2", refs["p2"])]),
+        _edit([{"page": 7, "code": "007", "label": "Café"}], [[7, "old"]], [([7, "007"], None), ([7, "old"], "labels:1.0")],
+              table="labels", key=("page", "code")) | {"extra": {"kept": True}},
+    ])
+    assert b.apply_patch(json.loads(json.dumps(patch))) == {"applied": 5, "skipped": 0, "unmatched": [], "conflicts": []}
+    assert sorted(b.sql("SELECT id, name FROM people").fetchall()) == [("p1", "Ann Lee"), ("p3", "Cy")]
+    assert b.sql("SELECT page, code, label FROM labels").fetchall() == [(7, "007", "Café")]
+    assert b.apply_patch(patch) == {"applied": 0, "skipped": 5, "unmatched": [], "conflicts": []}
+
+
+def test_a_changed_row_is_a_conflict_and_the_other_keys_still_apply(tmp_path):
+    b = _bucket(tmp_path / "b.bucket")
+    refs = _people_table(b)
+    b.add_table("people", [{"id": "p2", "name": "Bob"}], key="id")
+    b.add_table("people", [{"id": "p4", "name": "Di"}], key="id")
+    patch = _patch([_edit([{"id": "p1", "name": "Ann Lee"}, {"id": "p2", "name": "Bo Diaz"}, {"id": "p4", "name": "Dee"}],
+                          expected=[("p1", refs["p1"]), ("p2", refs["p2"]), ("p4", None)])])
+    result = b.apply_patch(patch)
+    assert result["applied"] == 1
+    assert [(c["key"], c["expected_unit_ref"], c["current_row"]["name"], c["proposed_row"]["name"], c["reviewer"])
+            for c in result["conflicts"]] == [("p2", refs["p2"], "Bob", "Bo Diaz", "sam"), ("p4", None, "Di", "Dee", "sam")]
+    assert sorted(b.sql("SELECT id, name FROM people").fetchall()) == [("p1", "Ann Lee"), ("p2", "Bob"), ("p4", "Di")]
+
+
+def test_a_partial_edit_changes_only_its_columns_and_is_skipped_once_there(tmp_path):
+    b = _bucket(tmp_path / "b.bucket")
+    b.add_table("people", [{"id": "p1", "name": "Ann", "desk": "metro"}], key="id")
+    ref = b["people"].rows()[0]["unit_ref"]
+    patch = _patch([_edit([{"id": "p1", "name": "Ann Lee"}], expected=[("p1", ref)], partial=True)])
+    assert b.apply_patch(patch)["applied"] == 1
+    assert b.sql("SELECT name, desk FROM people").fetchall() == [("Ann Lee", "metro")]
+    assert b.apply_patch(patch)["skipped"] == 1
+
+
+def test_dry_run_reports_without_writing(tmp_path):
+    alice = _bucket(tmp_path / "alice.bucket")
+    alice.review("ex", _ref(alice, "ann"), "correct", reviewer="alice")
+    mine = _bucket(tmp_path / "mine.bucket")
+    refs = _people_table(mine)
+    patch = alice.export_reviews() | {"edits": [_edit([{"id": "p1", "name": "Ann Lee"}], expected=[("p1", refs["p1"])])]}
+    assert mine.apply_patch(patch, dry_run=True) == {"applied": 2, "skipped": 0, "unmatched": [], "conflicts": []}
+    assert "reviews" not in mine.names()
+    assert mine.sql("SELECT name FROM people WHERE id = 'p1'").fetchone() == ("Ann",)
+    assert mine.apply_patch(patch)["applied"] == 2
+
+
+def test_a_unit_review_whose_results_changed_since_needs_a_recheck_as_if_made_here(tmp_path):
+    alice = _rerun_bucket(tmp_path / "alice.bucket", "staff")
+    alice.review("ex", "src:1.0", "correct", reviewer="alice")
+    alice.review("ex", "src:3.0", "correct", reviewer="alice")
+    patch = alice.export_reviews()
+    assert {r["target"]: r["expected_results_sig"] for r in patch["reviews"]}["src:3.0"] == ""
+
+    mine = _rerun_bucket(tmp_path / "mine.bucket", "staff")
+    mine.review("ex", "src:1.0", "correct", reviewer="soma")
+    mine.run(_staff("board"), over="src", into="ex", columns={"name": str, "role": str})
+    assert mine.apply_patch(patch)["applied"] == 2
+    got = mine.sql("SELECT unit, reviewer, match FROM ex_reviews ORDER BY unit, reviewer").fetchall()
+    assert got == [("src:1.0", "alice", "needs_recheck"), ("src:1.0", "soma", "needs_recheck"), ("src:3.0", "alice", "current")]
+
+
+def test_edits_to_tables_this_bucket_lacks_are_reported_not_fatal(tmp_path):
+    b = _bucket(tmp_path / "b.bucket")
+    result = b.apply_patch(_patch([_edit([{"id": "p1", "name": "Ann"}], expected=[("p1", None)])]))
+    assert result["applied"] == 0 and [u["table"] for u in result["unmatched"]] == ["people"]
+
+
+@pytest.mark.parametrize("edit", [
+    {"table": "people", "key": [], "rows": []},
+    {"table": "people", "key": ["id"], "rows": [{"name": "no key"}]},
+    {"table": "people", "key": ["id"], "rows": "p1"},
+    {"table": "", "key": ["id"]},
+])
+def test_a_malformed_edit_refuses_the_whole_patch_before_writing(tmp_path, edit):
+    b = _bucket(tmp_path / "b.bucket")
+    _people_table(b)
+    with pytest.raises(laceleaf.LaceleafError) as e:
+        b.apply_patch(_patch([_edit([{"id": "p1", "name": "X"}], expected=[("p1", None)]), edit]))
+    assert e.value.code == "invalid_argument"
+    assert b.sql("SELECT name FROM people WHERE id = 'p1'").fetchone() == ("Ann",)

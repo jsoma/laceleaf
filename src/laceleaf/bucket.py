@@ -1501,19 +1501,22 @@ class Bucket:
         return reviews_mod.sample(self, layer, n, seed=seed, name=name)
 
     def export_reviews(self, layer: str | None = None, *, reviewer: str | None = None) -> dict[str, Any]:
-        """Return each reviewer's latest verdicts as a `laceleaf-patch@1` dict for `apply_patch()` elsewhere.
+        """Return each reviewer's latest verdicts as a `laceleaf-patch@2` dict for `apply_patch()` elsewhere.
 
         `layer` and `reviewer` narrow the export. `json.dump` the result to share it as a file; `laceleaf-client.js`
         writes the same format from a published page.
         """
         return reviews_mod.export_patch(self, layer, reviewer)
 
-    def apply_patch(self, patch: Mapping[str, Any] | str | Path) -> dict[str, Any]:
-        """Record the verdicts in a `laceleaf-patch@1` dict or JSON file under each entry's `reviewer`.
+    def apply_patch(self, patch: Mapping[str, Any] | str | Path, *, dry_run: bool = False) -> dict[str, Any]:
+        """Apply a `laceleaf-patch@2` dict or JSON file: its table edits, then its verdicts under each `reviewer`.
 
-        Returns `{"applied", "skipped", "unmatched"}`: verdicts already current for that reviewer are skipped, and
-        targets this bucket does not have are listed in `unmatched` with the reason. Disagreements between reviewers
-        then show as `outcome = 'disputed'` in `<layer>_reviews`.
+        Returns `{"applied", "skipped", "unmatched", "conflicts"}`. An edited key is written only while its row is
+        still the one the editor saw; otherwise it is listed in `conflicts` with the current and proposed rows. A unit
+        review whose results have changed since it was made is recorded as `needs_recheck`. Edits and verdicts this bucket already
+        holds are skipped, and tables or targets it does not have are listed in `unmatched` with the reason.
+        Disagreements between reviewers show as `outcome = 'disputed'` in `<layer>_reviews`. `dry_run=True` reports
+        the same counts without writing.
         """
         self.writable()
         if isinstance(patch, (str, Path)):
@@ -1521,7 +1524,7 @@ class Bucket:
                 patch = json.loads(Path(patch).read_text(encoding="utf-8"))
             except (OSError, ValueError) as e:
                 raise LaceleafError("invalid_argument", f"cannot read the patch {str(patch)!r}: {e}") from e
-        return reviews_mod.apply_patch(self, patch)  # type: ignore[arg-type]
+        return reviews_mod.apply_patch(self, patch, dry_run=dry_run)  # type: ignore[arg-type]
 
     def scorecard(self, layer: str) -> Relation:
         """Review counts for `layer` per tool version (`tool`, `fn`, `run_sig`), unit state and sample.

@@ -18,6 +18,7 @@ These are ordinary tables and views, so they are published with the bucket and r
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as _dt
 import random
 from collections.abc import Mapping
@@ -129,6 +130,7 @@ def review(
     reviewer: str = "",
     sample: str | None = None,
     reviewed_at: str | None = None,
+    seen_results_sig: str | None = None,
 ) -> int:
     names = _check_layer(b, layer)
     if verdict not in VERDICTS:
@@ -172,6 +174,8 @@ def review(
     ):
         raise LaceleafError("invalid_argument", f"{unit!r} is not in the review sample {sample!r} of {layer!r}")
     state, results_sig, made_by, fn, run_sig = status
+    if seen_results_sig is not None and not item:
+        results_sig = seen_results_sig
     row = {
         "layer": layer, "unit": unit, "item": item,
         "item_group": _item_group(b, names, layer, str(unit), item, aspect, reviewer), "aspect": aspect, "verdict": verdict, "note": note,
@@ -443,11 +447,16 @@ def reviewed_units(b: Bucket, layer: str, sample: str | None = None) -> list[str
     return [str(r[0]) for r in rows]
 
 
-PATCH_FORMAT = "laceleaf-patch@1"
+PATCH_FORMAT = "laceleaf-patch@2"
+_EDIT_FIELDS = ("table", "key", "rows", "partial", "delete_keys", "expected_unit_refs", "reviewer", "edited_at")
 
 
 def export_patch(b: Bucket, layer: str | None = None, reviewer: str | None = None) -> dict[str, Any]:
-    """Each reviewer's latest verdict per (layer, unit, item group, aspect) as a `laceleaf-patch@1` dict."""
+    """Each reviewer's latest verdict per (layer, unit, item group, aspect) as a `laceleaf-patch@2` dict.
+
+    A unit review carries `expected_results_sig`, the unit's results as reviewed, so in a bucket whose tool has since
+    produced different results for that unit the verdict shows as `needs_recheck`, as it would had it been made there.
+    """
     entries: list[dict[str, Any]] = []
     if REVIEWS in b.names():
         where, params = [], []
@@ -456,15 +465,17 @@ def export_patch(b: Bucket, layer: str | None = None, reviewer: str | None = Non
                 where.append(f"{col} = ?")
                 params.append(value)
         rows = b.sql(
-            f"SELECT layer, CASE WHEN item <> '' THEN item ELSE unit END, verdict, aspect, note, reviewer, sample, reviewed_at "
+            f"SELECT layer, CASE WHEN item <> '' THEN item ELSE unit END, verdict, aspect, note, reviewer, sample, reviewed_at, "
+            "CASE WHEN item = '' THEN coalesce(results_sig, '') END "
             f"FROM {q(REVIEWS)} {'WHERE ' + ' AND '.join(where) if where else ''} "
             "QUALIFY row_number() OVER (PARTITION BY layer, unit, item_group, aspect, reviewer ORDER BY review_id DESC) = 1 "
             "ORDER BY review_id",
             params=params,
         ).fetchall()
-        keys = ("layer", "target", "verdict", "aspect", "note", "reviewer", "sample", "reviewed_at")
+        keys = ("layer", "target", "verdict", "aspect", "note", "reviewer", "sample", "reviewed_at", "expected_results_sig")
         entries = [dict(zip(keys, r, strict=True)) for r in rows]
-    return {"format": PATCH_FORMAT, "base_edition": None, "reviewer": reviewer or "", "created_at": _now(), "reviews": entries}
+    return {"format": PATCH_FORMAT, "base_edition": None, "reviewer": reviewer or "", "created_at": _now(),
+            "edits": [], "reviews": entries}
 
 
 def _entry(raw: object, default: str) -> dict[str, Any]:
@@ -472,7 +483,8 @@ def _entry(raw: object, default: str) -> dict[str, Any]:
         raise LaceleafError("invalid_argument", f"each patch review is an object, not {raw!r}")
     e = {"layer": raw.get("layer"), "target": raw.get("target"), "verdict": raw.get("verdict"),
          "aspect": raw.get("aspect") or "", "note": raw.get("note") or "", "reviewer": raw.get("reviewer") or default,
-         "sample": raw.get("sample"), "reviewed_at": raw.get("reviewed_at") or None}
+         "sample": raw.get("sample"), "reviewed_at": raw.get("reviewed_at") or None,
+         "expected_results_sig": raw.get("expected_results_sig")}
     for name in ("layer", "target"):
         if not isinstance(e[name], str) or not e[name]:
             raise LaceleafError("invalid_argument", f"a patch review needs a {name}, not {e[name]!r}")
@@ -481,10 +493,152 @@ def _entry(raw: object, default: str) -> dict[str, Any]:
     for name in ("aspect", "note", "reviewer"):
         if not isinstance(e[name], str):
             raise LaceleafError("invalid_argument", f"{name} must be a string, not {e[name]!r}")
-    for name in ("sample", "reviewed_at"):
+    for name in ("sample", "reviewed_at", "expected_results_sig"):
         if e[name] is not None and not isinstance(e[name], str):
             raise LaceleafError("invalid_argument", f"{name} must be a string, not {e[name]!r}")
     return e
+
+
+def _edit(raw: object, default: str) -> dict[str, Any]:
+    if not isinstance(raw, Mapping):
+        raise LaceleafError("invalid_argument", f"each patch edit is an object, not {raw!r}")
+    e = {name: raw.get(name) for name in _EDIT_FIELDS}
+    e["rows"] = [] if e["rows"] is None else e["rows"]
+    e["delete_keys"] = [] if e["delete_keys"] is None else e["delete_keys"]
+    e["expected_unit_refs"] = [] if e["expected_unit_refs"] is None else e["expected_unit_refs"]
+    e["reviewer"] = e["reviewer"] or default
+    if not isinstance(e["table"], str) or not e["table"]:
+        raise LaceleafError("invalid_argument", f"a patch edit needs a table, not {e['table']!r}")
+    key = e["key"]
+    if isinstance(key, str):
+        key = [key]
+    if not isinstance(key, list) or not key or not all(isinstance(k, str) and k for k in key):
+        raise LaceleafError("invalid_argument", f"a patch edit needs its key column(s), not {e['key']!r}")
+    e["key"] = tuple(key)
+    if not isinstance(e["rows"], list) or not all(isinstance(r, Mapping) for r in e["rows"]):
+        raise LaceleafError("invalid_argument", "a patch edit's rows is a list of objects")
+    if not all(k in r for r in e["rows"] for k in e["key"]):
+        raise LaceleafError("invalid_argument", f"every row of a patch edit to {e['table']!r} needs its key {list(e['key'])}")
+    for name in ("delete_keys", "expected_unit_refs"):
+        if not isinstance(e[name], list):
+            raise LaceleafError("invalid_argument", f"a patch edit's {name} is a list, not {e[name]!r}")
+    if type(e["partial"]) is not bool and e["partial"] is not None:
+        raise LaceleafError("invalid_argument", f"partial must be true or false, not {e['partial']!r}")
+    e["partial"] = bool(e["partial"])
+    for name in ("reviewer", "edited_at"):
+        if e[name] is not None and not isinstance(e[name], str):
+            raise LaceleafError("invalid_argument", f"{name} must be a string, not {e[name]!r}")
+    e["reviewer"] = e["reviewer"] or ""
+    return e
+
+
+def _same(current: Any, proposed: Any) -> bool:
+    """Whether a stored value equals a value from patch JSON (where dates and times arrive as ISO strings)."""
+    if isinstance(current, (_dt.datetime, _dt.date, _dt.time)) and isinstance(proposed, str):
+        try:
+            return current == type(current).fromisoformat(proposed.replace("Z", "+00:00"))
+        except ValueError:
+            return False
+    if isinstance(current, Mapping) and isinstance(proposed, Mapping):
+        return current.keys() == proposed.keys() and all(_same(current[k], proposed[k]) for k in current)
+    if isinstance(current, (list, tuple)) and isinstance(proposed, (list, tuple)):
+        return len(current) == len(proposed) and all(_same(c, v) for c, v in zip(current, proposed, strict=True))
+    return bool(current == proposed)
+
+
+@dataclasses.dataclass
+class _Split:
+    rows: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    deletes: list[Any] = dataclasses.field(default_factory=list)
+    expected: dict[Any, str | None] = dataclasses.field(default_factory=dict)
+    skipped: int = 0
+    conflicts: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+
+
+def _split_keys(
+    e: Mapping[str, Any],
+    touched: list[tuple[Any, ...]],
+    upserts: Mapping[tuple[Any, ...], dict[str, Any]],
+    expected: Mapping[tuple[Any, ...], str | None],
+    state: Mapping[tuple[Any, ...], tuple[str, str]],
+    current: Mapping[tuple[Any, ...], dict[str, Any]],
+    columns: list[str],
+) -> _Split:
+    """Sort an edit's keys: already at the edit's values (skipped), base row still current (clean), else a conflict."""
+    out = _Split()
+    for k in touched:
+        plain = k[0] if len(k) == 1 else k
+        proposed = upserts.get(k)
+        cur_ref = state[k][0] if k in state else None
+        row = current.get(k)
+        if proposed is None:
+            done = row is None
+        else:
+            done = row is not None and all(_same(row.get(c), proposed[c]) for c in proposed) and (
+                e["partial"] or all(row.get(c) is None for c in columns if c not in proposed))
+        if done:
+            out.skipped += 1
+        elif cur_ref == expected[k]:
+            out.expected[plain] = cur_ref
+            if proposed is None:
+                out.deletes.append(plain)
+            else:
+                out.rows.append(proposed)
+        else:
+            out.conflicts.append({
+                "table": e["table"], "key": plain if len(k) == 1 else list(k), "expected_unit_ref": expected[k],
+                "current_unit_ref": cur_ref, "current_row": row, "proposed_row": proposed, "reviewer": e["reviewer"]})
+    return out
+
+
+def _apply_edit(b: Bucket, e: Mapping[str, Any], *, dry_run: bool) -> tuple[int, int, list[dict[str, Any]], list[dict[str, Any]]]:
+    """Write the keys of one edit whose base row is still current; keys already at the edit's values are skipped."""
+    from ..core.keyed_write import _parse_delete_keys, _parse_expected_unit_refs
+    from ..core.scan import _NoOpWrite
+    from ..storage.graph import WriteSummary
+    from ..storage.row_types import _normalize_key
+
+    table, key = e["table"], e["key"]
+    base = {k: e[k] for k in ("table", "reviewer")}
+    applied = skipped = 0
+    conflicts: list[dict[str, Any]] = []
+    try:
+        with b.core.transaction() as tx:
+            desc = tx.relations.get(table)
+            if desc is None or desc.policy != "keyed" or desc.meta.get("internal"):
+                raise LaceleafError("not_found", f"this bucket has no keyed table named {table!r}")
+            if tuple(desc.keys) != key:
+                raise LaceleafError("invalid_argument", f"{table!r} is keyed by {list(desc.keys)}, not {list(key)}")
+            schema = dict(desc.schema)
+            n = len(key)
+            expected = _parse_expected_unit_refs(e["expected_unit_refs"], key, schema, e["rows"]) or {}
+            expected = {_normalize_key(k, n): v for k, v in expected.items()}
+            upserts = {tuple(r[k] for k in key): dict(r) for r in e["rows"]}
+            deletes = [_normalize_key(k, n) for k in _parse_delete_keys(e["delete_keys"], key, schema)]
+            touched = [*upserts, *deletes]
+            missing = [list(k) for k in touched if k not in expected]
+            if missing:
+                raise LaceleafError("invalid_argument", f"expected_unit_refs has no entry for key(s) {missing} of {table!r}")
+            state = b.core._current_key_state(desc)
+            current = b.core._current_rows_for_keys(desc, [k for k in touched if k in state])
+            split = _split_keys(e, touched, upserts, expected, state, current, [c for c in schema if c not in key])
+            skipped, conflicts = split.skipped, split.conflicts
+            applied = len(split.rows) + len(split.deletes)
+            clean_rows, clean_deletes, clean_expected = split.rows, split.deletes, split.expected
+            if dry_run or not (clean_rows or clean_deletes):
+                raise _NoOpWrite(WriteSummary())
+            if clean_rows:
+                b.core.write_keyed(table, clean_rows, keys=key, mode="append", delete_keys=clean_deletes or None,
+                                   partial=e["partial"], expected_unit_refs=clean_expected, _transaction=tx)
+            else:
+                b.core.delete_rows(table, keys=clean_deletes, expected_unit_refs=clean_expected, _transaction=tx)
+    except _NoOpWrite:
+        pass
+    except LaceleafError as err:
+        if err.code not in ("not_found", "invalid_argument", "key_differs", "unknown_name"):
+            raise
+        return 0, 0, [base | {"error": str(err)}], []
+    return applied, skipped, [], conflicts
 
 
 def _already(b: Bucket, e: Mapping[str, Any]) -> bool:
@@ -501,27 +655,54 @@ def _already(b: Bucket, e: Mapping[str, Any]) -> bool:
     return any((v, n, m) == (e["verdict"], e["note"], "current") for v, n, m in live)
 
 
-def apply_patch(b: Bucket, patch: Mapping[str, Any]) -> dict[str, Any]:
-    """Replay a `laceleaf-patch@1` dict's verdicts; ones `<layer>_reviews` already shows as current are skipped."""
+def _reviewable(b: Bucket, e: Mapping[str, Any]) -> None:
+    """Raise the error `review()` would for an entry, without writing (for `dry_run`)."""
+    _check_layer(b, e["layer"])
+    if b.sql(f"SELECT 1 FROM {q(e['layer'])} WHERE unit_ref = ? LIMIT 1", params=[e["target"]]).fetchall():
+        return
+    if _status_row(b, e["layer"], e["target"]) is None:
+        raise LaceleafError("not_found", f"{e['target']!r} is neither a row of {e['layer']!r} nor an input unit with a result")
+
+
+def apply_patch(b: Bucket, patch: Mapping[str, Any], *, dry_run: bool = False) -> dict[str, Any]:
+    """Replay a `laceleaf-patch@2` dict: its table edits first, then its verdicts.
+
+    An edited key is written only when its row is still the one the editor saw (`expected_unit_refs`); a key whose
+    row has since changed is returned in `conflicts` with both versions, and a key already holding the edit's values
+    is skipped, so applying a patch twice changes nothing. With `dry_run=True` nothing is written.
+    """
     if not isinstance(patch, Mapping) or patch.get("format") != PATCH_FORMAT or not isinstance(patch.get("reviews"), list):
         raise LaceleafError("invalid_argument", f"a patch is a {PATCH_FORMAT} object with a reviews list")
+    raw_edits = patch.get("edits", [])
+    if not isinstance(raw_edits, list):
+        raise LaceleafError("invalid_argument", "a patch's edits is a list")
     default = patch.get("reviewer") or ""
     if not isinstance(default, str):
         raise LaceleafError("invalid_argument", f"the patch reviewer must be a string, not {default!r}")
+    edits = [_edit(raw, default) for raw in raw_edits]
     entries = [_entry(raw, default) for raw in patch["reviews"]]
     applied = skipped = 0
     unmatched: list[dict[str, Any]] = []
+    conflicts: list[dict[str, Any]] = []
+    for e in edits:
+        a, s, u, c = _apply_edit(b, e, dry_run=dry_run)
+        applied, skipped = applied + a, skipped + s
+        unmatched += u
+        conflicts += c
     for e in entries:
         try:
             if _already(b, e):
                 skipped += 1
                 continue
-            review(b, e["layer"], e["target"], e["verdict"], aspect=e["aspect"], note=e["note"], reviewer=e["reviewer"],
-                   sample=e["sample"], reviewed_at=e["reviewed_at"])
+            if dry_run:
+                _reviewable(b, e)
+            else:
+                review(b, e["layer"], e["target"], e["verdict"], aspect=e["aspect"], note=e["note"], reviewer=e["reviewer"],
+                       sample=e["sample"], reviewed_at=e["reviewed_at"], seen_results_sig=e["expected_results_sig"])
         except LaceleafError as err:
             if err.code not in ("not_found", "invalid_argument"):
                 raise
             unmatched.append({k: e[k] for k in ("layer", "target", "verdict", "aspect", "reviewer")} | {"error": str(err)})
             continue
         applied += 1
-    return {"applied": applied, "skipped": skipped, "unmatched": unmatched}
+    return {"applied": applied, "skipped": skipped, "unmatched": unmatched, "conflicts": conflicts}

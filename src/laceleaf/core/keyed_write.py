@@ -1,7 +1,9 @@
 """Steps of `Core._write_keyed_like`: argument checks, schema resolution, key planning, and part building."""
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping, Sequence
+import json
+import math
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -641,3 +643,146 @@ def build_parts(
         new_parts = core._compact_keyed_parts(name, schema, plan.key_tuple, new_parts, part_seq)
         core._discard_unpublished(promoted)
     return new_parts
+
+
+_INT_KEY_TYPES = frozenset({
+    "TINYINT",
+    "SMALLINT",
+    "INTEGER",
+    "INT",
+    "BIGINT",
+    "HUGEINT",
+    "UTINYINT",
+    "USMALLINT",
+    "UINTEGER",
+    "UBIGINT",
+})
+_FLOAT_KEY_TYPES = frozenset({"FLOAT", "DOUBLE", "REAL"})
+
+
+def _infer_key_type_from_rows(col: str, rows: Sequence[Mapping[str, Any]]) -> str | None:
+    for r in rows:
+        v = r.get(col)
+        if v is None:
+            continue
+        if type(v) is bool:
+            return "BOOLEAN"
+        if type(v) is int:
+            return "BIGINT"
+        if type(v) is float:
+            return "DOUBLE"
+        if isinstance(v, str):
+            return "VARCHAR"
+    return None
+
+
+def _coerce_key_scalar(val: Any, duck_type: str | None, *, from_string_key: bool = False) -> Any:
+    if not from_string_key or not isinstance(val, str) or not duck_type:
+        return val
+    dt = duck_type.upper()
+    if dt in _INT_KEY_TYPES:
+        try:
+            return int(val)
+        except ValueError:
+            raise LaceleafError("invalid_argument", f"expected integer key value, not {val!r}") from None
+    if dt in _FLOAT_KEY_TYPES:
+        try:
+            out = float(val)
+        except ValueError:
+            raise LaceleafError("invalid_argument", f"expected numeric key value, not {val!r}") from None
+        if not math.isfinite(out):
+            raise LaceleafError("invalid_argument", f"expected finite numeric key value, not {val!r}")
+        return out
+    if dt == "BOOLEAN":
+        low = val.strip().lower()
+        if low == "true":
+            return True
+        if low == "false":
+            return False
+        raise LaceleafError("invalid_argument", f"expected boolean key value, not {val!r}")
+    return val
+
+
+def _parse_delete_keys(
+    raw_keys: list[Any],
+    key_tuple: tuple[str, ...],
+    schema_map: Mapping[str, str],
+) -> list[Any]:
+    n_keys = len(key_tuple)
+    out: list[Any] = []
+    for item in raw_keys:
+        if n_keys == 1:
+            if isinstance(item, (list, dict)):
+                raise LaceleafError("invalid_argument", f"delete_keys entries for single key {key_tuple[0]!r} must be scalars")
+            out.append(_coerce_key_scalar(item, schema_map.get(key_tuple[0])))
+        else:
+            if not isinstance(item, list) or len(item) != n_keys:
+                raise LaceleafError("invalid_argument", f"delete_keys entries for composite key {list(key_tuple)} must be {n_keys}-element arrays")
+            if any(isinstance(v, (list, dict)) for v in item):
+                raise LaceleafError("invalid_argument", "composite key elements must be scalars")
+            out.append(tuple(_coerce_key_scalar(v, schema_map.get(k)) for k, v in zip(key_tuple, item, strict=True)))
+    return out
+
+
+def _parse_expected_key(
+    raw_k: Any,
+    key_tuple: tuple[str, ...],
+    key_types: Sequence[str | None],
+    *,
+    keys_are_json_strings: bool,
+) -> Any:
+    n_keys = len(key_tuple)
+    if n_keys == 1:
+        if isinstance(raw_k, (list, dict)):
+            raise LaceleafError("invalid_argument", f"expected_unit_refs key for {key_tuple[0]!r} must be a scalar")
+        return _coerce_key_scalar(raw_k, key_types[0], from_string_key=keys_are_json_strings)
+    parsed_parts: Any = raw_k
+    if keys_are_json_strings and isinstance(raw_k, str):
+        try:
+            parsed_parts = json.loads(raw_k)
+        except json.JSONDecodeError:
+            raise LaceleafError(
+                "invalid_argument",
+                f"composite key {raw_k!r} in expected_unit_refs must be a JSON-encoded {n_keys}-element array",
+            ) from None
+    if not isinstance(parsed_parts, list) or len(parsed_parts) != n_keys:
+        raise LaceleafError(
+            "invalid_argument",
+            f"composite key in expected_unit_refs must be a {n_keys}-element array for key {list(key_tuple)}",
+        )
+    if any(isinstance(v, (list, dict)) for v in parsed_parts):
+        raise LaceleafError("invalid_argument", "composite key elements must be scalars")
+    return tuple(
+        _coerce_key_scalar(v, kt, from_string_key=False) for v, kt in zip(parsed_parts, key_types, strict=True)
+    )
+
+
+def _parse_expected_unit_refs(
+    raw_expected: Any,
+    key_tuple: tuple[str, ...],
+    schema_map: Mapping[str, str],
+    rows: Sequence[Mapping[str, Any]],
+) -> dict[Any, str | None] | None:
+    if raw_expected is None:
+        return None
+    key_types = [schema_map.get(k) or _infer_key_type_from_rows(k, rows) for k in key_tuple]
+    if isinstance(raw_expected, dict):
+        items: Iterable[tuple[Any, Any]] = raw_expected.items()
+        keys_are_json_strings = True
+    elif isinstance(raw_expected, list):
+        if any(not isinstance(e, list) or len(e) != 2 for e in raw_expected):
+            raise LaceleafError("invalid_argument", "expected_unit_refs array entries must be [key, unit_ref] pairs")
+        items = [(e[0], e[1]) for e in raw_expected]
+        keys_are_json_strings = False
+    else:
+        raise LaceleafError("invalid_argument", "expected_unit_refs must be a JSON object, list of pairs, or null")
+
+    out: dict[Any, str | None] = {}
+    for raw_k, exp_ref in items:
+        if exp_ref is not None and not isinstance(exp_ref, str):
+            raise LaceleafError("invalid_argument", f"expected_unit_refs values must be string or null, not {exp_ref!r}")
+        coerced_k = _parse_expected_key(raw_k, key_tuple, key_types, keys_are_json_strings=keys_are_json_strings)
+        if coerced_k in out:
+            raise LaceleafError("invalid_argument", f"duplicate key in expected_unit_refs: {coerced_k!r}")
+        out[coerced_k] = exp_ref
+    return out
