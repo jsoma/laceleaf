@@ -24,6 +24,18 @@
  * `options.renderedPages` (24). `save` and `review` reject, and `watch` does nothing.
  */
 
+import {
+  PATCH_FORMAT,
+  REVIEW_VERDICTS,
+  comparePatches,
+  createDraftStore,
+  decodePatchUrl,
+  encodePatchUrl,
+  normalizePatch,
+  normalizeReviewEntry,
+  readPatchFromFile,
+} from "./laceleaf-patch.js";
+
 const DUCKDB_URL = "https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.32.0/+esm";
 const PDFJS_URL = "https://cdn.jsdelivr.net/npm/pdfjs-dist@6.2.108/build/pdf.min.mjs";
 const DEFAULT_LIMIT = 500;
@@ -262,10 +274,60 @@ function stripBlob(cite) {
   return rest;
 }
 
-async function publishedClient(base, manifest, options) {
+const REVIEW_TABLE_COLUMNS = "layer VARCHAR, target VARCHAR, verdict VARCHAR, aspect VARCHAR, note VARCHAR, reviewer VARCHAR, sample VARCHAR, reviewed_at VARCHAR";
+
+function sqlLit(value) {
+  return value == null ? "NULL" : `'${String(value).replace(/'/g, "''")}'`;
+}
+
+async function replaceReviewTable(conn, tableName, rows) {
+  const qName = quoteIdent(tableName);
+  await conn.query(`CREATE OR REPLACE TABLE ${qName} (${REVIEW_TABLE_COLUMNS})`);
+  const chunkSize = 200;
+  for (let i = 0; i < rows.length; i += chunkSize) {
+    const values = rows.slice(i, i + chunkSize).map((r) => (
+      `(${sqlLit(r.layer)}, ${sqlLit(r.target)}, ${sqlLit(r.verdict)}, ${sqlLit(r.aspect ?? "")}, `
+      + `${sqlLit(r.note ?? "")}, ${sqlLit(r.reviewer ?? "")}, ${sqlLit(r.sample ?? null)}, ${sqlLit(r.reviewed_at ?? "")})`
+    )).join(", ");
+    await conn.query(`INSERT INTO ${qName} VALUES ${values}`);
+  }
+}
+
+function readOnlyError(method) {
+  const err = new Error(`This edition is read-only: ${method}() needs a live bucket served by laceleaf.ui.`);
+  err.code = "read_only";
+  return err;
+}
+
+async function publishedClient(base, manifest, options, manifestId = null) {
   const web = manifest.web || {};
   const fileHref = (key) => new URL(key, base).href;
+  const localDrafts = Boolean(options.localDrafts);
+  const editionId = (typeof manifest?.edition === "string" && manifest.edition)
+    || (typeof manifestId === "string" && manifestId)
+    || base.href;
+  const defaultReviewer = typeof options.reviewer === "string" ? options.reviewer : "";
+  const draftStore = localDrafts
+    ? createDraftStore({ dbName: options.draftDbName || "laceleaf-drafts", storage: options.storage ?? null })
+    : null;
+  const peerPatches = new Map();
+  const watchListeners = new Set();
+  let draftRevision = 0;
   let dbPromise = null;
+
+  function notifyDraftChange() {
+    draftRevision += 1;
+    for (const listener of [...watchListeners]) {
+      try { listener(draftRevision); } catch { /* ignore listener errors */ }
+    }
+  }
+
+  async function writeReviewTables(conn) {
+    const draftRows = draftStore ? await draftStore.load(editionId) : [];
+    const peerRows = [...peerPatches.values()].flatMap((p) => p.reviews);
+    await replaceReviewTable(conn, "draft_reviews", draftRows);
+    await replaceReviewTable(conn, "peer_reviews", peerRows);
+  }
   // Each relation sits where the live bucket's DuckDB has it: `read.*.stored` is "<schema>.<local>", and schema
   // names never contain dots (a project `alice.housing` is schema `alice__housing`).
   const stored = { ...(manifest.read?.relations || {}), ...(manifest.read?.status_relations || {}) };
@@ -306,6 +368,9 @@ async function publishedClient(base, manifest, options) {
       await conn.query(`CREATE SCHEMA IF NOT EXISTS "_laceleaf_web"`);
       await conn.query(`CREATE VIEW "_laceleaf_web"."citations" AS ${await register("citations", web.citations)}`);
     }
+    if (localDrafts || peerPatches.size > 0) {
+      await writeReviewTables(conn);
+    }
     return conn;
   }
 
@@ -314,6 +379,18 @@ async function publishedClient(base, manifest, options) {
   let queue = Promise.resolve();
   function run(sql, params, limit = Infinity) {
     const job = queue.then(() => runNow(sql, params, limit));
+    queue = job.catch(() => {});
+    return job;
+  }
+
+  function syncDraftTables() {
+    if (!dbPromise || (!localDrafts && peerPatches.size === 0)) return Promise.resolve();
+    const job = queue.then(async () => {
+      if (!dbPromise) return;
+      let conn;
+      try { conn = await dbPromise; } catch { return; }
+      await writeReviewTables(conn);
+    });
     queue = job.catch(() => {});
     return job;
   }
@@ -452,21 +529,102 @@ async function publishedClient(base, manifest, options) {
     return png;
   }
 
-  return {
+  const client = {
     kind: "published",
-    edition: manifest,
+    localDrafts,
+    edition: localDrafts ? editionId : manifest,
+    manifest,
     async query(sql, params = null, { limit = DEFAULT_LIMIT } = {}) {
       const { columns, rows } = await run(sql, params, limit + 1);
       return { columns, rows: rows.slice(0, limit), truncated: rows.length > limit };
     },
     async save() {
-      throw new Error("This edition is read-only: save() needs a live bucket served by laceleaf.ui.");
+      throw readOnlyError("save");
     },
-    async review() {
-      throw new Error("This edition is read-only: review() needs a live bucket served by laceleaf.ui.");
+    async review(layer, target, verdict, { aspect = "", note = "", reviewer, sample = null } = {}) {
+      if (!localDrafts) {
+        throw readOnlyError("review");
+      }
+      const entry = normalizeReviewEntry(
+        {
+          layer,
+          target,
+          verdict,
+          aspect,
+          note,
+          reviewer: reviewer !== undefined ? reviewer : defaultReviewer,
+          sample,
+          reviewed_at: new Date().toISOString(),
+        },
+        defaultReviewer,
+      );
+      const updated = await draftStore.append(editionId, entry);
+      await syncDraftTables();
+      notifyDraftChange();
+      return { review_id: updated.length, local: true, entry };
     },
-    watch() {
-      return () => {};
+    async draftReviews() {
+      return draftStore ? draftStore.load(editionId) : [];
+    },
+    async clearDrafts() {
+      if (!localDrafts) {
+        throw readOnlyError("clearDrafts");
+      }
+      await draftStore.clear(editionId);
+      await syncDraftTables();
+      notifyDraftChange();
+      return { cleared: true };
+    },
+    async exportPatch({ reviewer } = {}) {
+      const reviews = draftStore ? await draftStore.load(editionId) : [];
+      const effectiveReviewer = reviewer !== undefined ? String(reviewer) : defaultReviewer;
+      return normalizePatch({
+        format: PATCH_FORMAT,
+        base_edition: editionId,
+        reviewer: effectiveReviewer,
+        created_at: new Date().toISOString(),
+        reviews,
+      });
+    },
+    async downloadPatch({ filename = "laceleaf-patch.json", reviewer } = {}) {
+      const patch = await client.exportPatch({ reviewer });
+      const json = JSON.stringify(patch, null, 2);
+      if (typeof document !== "undefined" && typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+        const blob = new Blob([json], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = filename;
+        link.style.display = "none";
+        document.body?.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 0);
+      }
+      return { patch, json, filename };
+    },
+    async sharePatchUrl({ baseUrl: shareBase = null, reviewer } = {}) {
+      const patch = await client.exportPatch({ reviewer });
+      return encodePatchUrl(patch, { baseUrl: shareBase });
+    },
+    async loadPeerPatch(patchOrFileOrUrl, { name = "peer" } = {}) {
+      const patch = await readPatchFromFile(patchOrFileOrUrl);
+      peerPatches.set(String(name || "peer"), patch);
+      await syncDraftTables();
+      if (localDrafts) notifyDraftChange();
+      const mine = await client.exportPatch();
+      return { patch, comparison: comparePatches(mine, patch) };
+    },
+    async compareWith(peerPatch) {
+      const theirs = await readPatchFromFile(peerPatch);
+      const mine = await client.exportPatch();
+      return comparePatches(mine, theirs);
+    },
+    syncDraftTables,
+    watch(onChange) {
+      if (!localDrafts || typeof onChange !== "function") return () => {};
+      watchListeners.add(onChange);
+      return () => { watchListeners.delete(onChange); };
     },
     async citation(ref) {
       const found = web.citations
@@ -500,6 +658,7 @@ async function publishedClient(base, manifest, options) {
       return null;
     },
   };
+  return client;
 }
 
 /** Connect to a live route prefix (such as "/laceleaf") or a published edition folder. Resolves to a client. */
@@ -517,5 +676,16 @@ export async function connect(source = "/laceleaf", options = {}) {
     return liveClient(base);
   }
   const manifest = await jsonOrThrow(await fetch(new URL(`manifests/${latest.manifest}.json`, folder)));
-  return publishedClient(folder, manifest, options);
+  return publishedClient(folder, manifest, options, latest.manifest);
 }
+
+export {
+  PATCH_FORMAT,
+  REVIEW_VERDICTS,
+  comparePatches,
+  createDraftStore,
+  decodePatchUrl,
+  encodePatchUrl,
+  normalizePatch,
+  readPatchFromFile,
+};

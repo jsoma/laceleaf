@@ -81,3 +81,13 @@ export { LaceleafCitation, citationWhere, quoteInText } from "./laceleaf-citatio
 export { LaceleafInspector, isEdited, valueText } from "./laceleaf-inspector.js";
 export { LaceleafMap, normalizeShape, checkCrsCompatibility, chooseProjection } from "./laceleaf-map.js";
 export { connect, relationRef } from "./laceleaf-client.js";
+export {
+  PATCH_FORMAT,
+  REVIEW_VERDICTS,
+  comparePatches,
+  createDraftStore,
+  decodePatchUrl,
+  encodePatchUrl,
+  normalizePatch,
+  readPatchFromFile,
+} from "./laceleaf-patch.js";
