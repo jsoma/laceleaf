@@ -642,7 +642,8 @@ def _apply_edit(b: Bucket, e: Mapping[str, Any], *, dry_run: bool) -> tuple[int,
 
 
 def _already(b: Bucket, e: Mapping[str, Any]) -> bool:
-    """True when `<layer>_reviews` already shows this verdict as current, or clearing has nothing left to withdraw."""
+    """True when `<layer>_reviews` already shows this verdict as current, this unit review was already imported as
+    made against the same results, or clearing has nothing left to withdraw."""
     if view_name(e["layer"]) not in b.names():
         return bool(e["verdict"] == "cleared")
     live = b.sql(
@@ -652,7 +653,16 @@ def _already(b: Bucket, e: Mapping[str, Any]) -> bool:
     ).fetchall()
     if e["verdict"] == "cleared":
         return not live
-    return any((v, n, m) == (e["verdict"], e["note"], "current") for v, n, m in live)
+    if any((v, n, m) == (e["verdict"], e["note"], "current") for v, n, m in live):
+        return True
+    if e.get("expected_results_sig") is None:
+        return False
+    latest = b.sql(
+        f"SELECT verdict, note, results_sig FROM {q(REVIEWS)} WHERE layer = ? AND unit = ? AND item = '' AND aspect = ? "
+        "AND reviewer = ? ORDER BY review_id DESC LIMIT 1",
+        params=[e["layer"], e["target"], e["aspect"], e["reviewer"]],
+    ).fetchall()
+    return bool(latest) and tuple(latest[0]) == (e["verdict"], e["note"], e["expected_results_sig"])
 
 
 def _reviewable(b: Bucket, e: Mapping[str, Any]) -> None:
