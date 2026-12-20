@@ -1,4 +1,4 @@
-"""Portable examples of Python's v2 bucket identities. Preserve JSON integer vs float tokens."""
+"""Portable v2 bucket identities. Preserve JSON integer vs float tokens. Sets have no portable digest."""
 
 import json
 from pathlib import Path
