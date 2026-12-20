@@ -28,10 +28,12 @@ import {
   PATCH_FORMAT,
   REVIEW_VERDICTS,
   collapseLatestReviews,
+  collapseTableEdits,
   comparePatches,
   createDraftStore,
   decodePatchUrl,
   encodePatchUrl,
+  normalizeEditEntry,
   normalizePatch,
   normalizeReviewEntry,
   readPatchFromFile,
@@ -454,7 +456,7 @@ function stripBlob(cite) {
   return rest;
 }
 
-const REVIEW_TABLE_COLUMNS = "layer VARCHAR, target VARCHAR, verdict VARCHAR, aspect VARCHAR, note VARCHAR, reviewer VARCHAR, sample VARCHAR, reviewed_at VARCHAR";
+const REVIEW_TABLE_COLUMNS = "layer VARCHAR, target VARCHAR, verdict VARCHAR, aspect VARCHAR, note VARCHAR, reviewer VARCHAR, sample VARCHAR, reviewed_at VARCHAR, expected_results_sig VARCHAR";
 
 async function replaceReviewTable(conn, tableName, rows) {
   const qName = quoteIdent(tableName);
@@ -462,7 +464,7 @@ async function replaceReviewTable(conn, tableName, rows) {
   await conn.query(`CREATE OR REPLACE TEMP TABLE ${tmpName} (${REVIEW_TABLE_COLUMNS})`);
   try {
     if (rows.length) {
-      const stmt = await conn.prepare(`INSERT INTO ${tmpName} VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+      const stmt = await conn.prepare(`INSERT INTO ${tmpName} VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`);
       try {
         for (const r of rows) {
           await stmt.query(
@@ -474,7 +476,185 @@ async function replaceReviewTable(conn, tableName, rows) {
             r.reviewer ?? "",
             r.sample ?? null,
             r.reviewed_at ?? "",
+            r.expected_results_sig ?? null,
           );
+        }
+      } finally {
+        await stmt.close();
+      }
+    }
+    await conn.query(`CREATE OR REPLACE TABLE ${qName} AS SELECT * FROM ${tmpName}`);
+  } finally {
+    await conn.query(`DROP TABLE IF EXISTS ${tmpName}`).catch(() => {});
+  }
+}
+
+function makeClientError(code, message) {
+  const err = new Error(message);
+  err.code = code;
+  return err;
+}
+
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isKeyScalar(value) {
+  return (
+    typeof value === "string"
+    || typeof value === "boolean"
+    || (typeof value === "number" && Number.isFinite(value))
+  );
+}
+
+function extractKeyFromRow(row, keyCols) {
+  if (keyCols.length === 1) {
+    const val = row[keyCols[0]];
+    if (!isKeyScalar(val)) {
+      throw makeClientError("invalid_argument", `row is missing valid scalar key column ${JSON.stringify(keyCols[0])}`);
+    }
+    return val;
+  }
+  const out = [];
+  for (const col of keyCols) {
+    const val = row[col];
+    if (!isKeyScalar(val)) {
+      throw makeClientError("invalid_argument", `row is missing valid scalar key column ${JSON.stringify(col)}`);
+    }
+    out.push(val);
+  }
+  return out;
+}
+
+function normalizeClientDeleteKey(rawDk, keyCols) {
+  if (keyCols.length === 1) {
+    if (!isKeyScalar(rawDk)) {
+      throw makeClientError("invalid_argument", `deleteKeys entries for single key ${JSON.stringify(keyCols[0])} must be scalars`);
+    }
+    return rawDk;
+  }
+  if (!Array.isArray(rawDk) || rawDk.length !== keyCols.length) {
+    throw makeClientError(
+      "invalid_argument",
+      `deleteKeys entries for composite key ${JSON.stringify(keyCols)} must be ${keyCols.length}-element arrays`,
+    );
+  }
+  for (const part of rawDk) {
+    if (!isKeyScalar(part)) {
+      throw makeClientError("invalid_argument", "composite deleteKeys elements must be scalars");
+    }
+  }
+  return [...rawDk];
+}
+
+function parseClientKeySpec(rawKey) {
+  if (rawKey === undefined || rawKey === null) return null;
+  const cols = typeof rawKey === "string" ? [rawKey] : (Array.isArray(rawKey) ? [...rawKey] : null);
+  if (!cols || cols.length === 0) {
+    throw makeClientError("invalid_argument", "key must be a non-empty string or array of non-empty strings");
+  }
+  const seen = new Set();
+  for (const col of cols) {
+    if (typeof col !== "string" || !col.trim()) {
+      throw makeClientError("invalid_argument", "key columns must be non-empty strings");
+    }
+    if (seen.has(col)) {
+      throw makeClientError("invalid_argument", `duplicate key column ${JSON.stringify(col)}`);
+    }
+    seen.add(col);
+  }
+  return cols;
+}
+
+function canonicalKey(keyValue) {
+  return JSON.stringify(keyValue);
+}
+
+function isComplexDuckType(sqlType) {
+  return /(\[\]|LIST|STRUCT|MAP|UNION|JSON)/i.test(String(sqlType || ""));
+}
+
+function inferSqlType(col, rows) {
+  let seen = false;
+  let allBool = true;
+  let allInt = true;
+  let allNum = true;
+  for (const row of rows) {
+    const val = row[col];
+    if (val === null || val === undefined) continue;
+    seen = true;
+    if (typeof val !== "boolean") allBool = false;
+    if (typeof val !== "number" || !Number.isFinite(val)) {
+      allNum = false;
+      allInt = false;
+    } else if (!Number.isInteger(val)) {
+      allInt = false;
+    }
+  }
+  if (!seen) return "VARCHAR";
+  if (allBool) return "BOOLEAN";
+  if (allInt) return "BIGINT";
+  if (allNum) return "DOUBLE";
+  return "VARCHAR";
+}
+
+function placeholderExpr(sqlType) {
+  const t = String(sqlType || "VARCHAR").trim() || "VARCHAR";
+  if (isComplexDuckType(t)) {
+    return `CAST(CAST(? AS JSON) AS ${t})`;
+  }
+  if (/^(VARCHAR|TEXT|STRING)$/i.test(t)) {
+    return "?";
+  }
+  return `CAST(? AS ${t})`;
+}
+
+function prepareInsertParam(val, sqlType) {
+  if (val === null || val === undefined) return null;
+  if (isComplexDuckType(sqlType) || typeof val === "object") {
+    return JSON.stringify(val);
+  }
+  return val;
+}
+
+async function queryConn(conn, sql, params = null, limit = Infinity) {
+  if (params != null && !Array.isArray(params)) {
+    throw new Error("a published edition takes positional params (an array), not named ones");
+  }
+  // Stream record batches and stop once `limit` rows are in hand, so a large result is never materialised.
+  const stmt = params && params.length ? await conn.prepare(sql) : null;
+  const rows = [];
+  let fields = null;
+  try {
+    const reader = stmt ? await stmt.send(...params) : await conn.send(sql);
+    for await (const batch of reader) {
+      fields ??= batch.schema.fields;
+      for (let r = 0; r < batch.numRows && rows.length < limit; r++) {
+        rows.push(fields.map((f, c) => jsonValue(batch.getChildAt(c).get(r), f.type)));
+      }
+      if (rows.length >= limit) { await reader.cancel?.(); break; }
+    }
+    fields ??= reader.schema?.fields ?? [];
+  } finally {
+    if (stmt) await stmt.close();
+  }
+  return { columns: fields.map((f) => f.name), rows };
+}
+
+async function materializeDraftTable(conn, tableName, colOrder, colTypes, rows) {
+  await conn.query(`CREATE SCHEMA IF NOT EXISTS "_laceleaf_draft"`);
+  const qName = `"_laceleaf_draft".${quoteIdent(tableName)}`;
+  const tmpName = quoteIdent(`__laceleaf_tmp_draft_${tableName}`);
+  const colDefs = colOrder.map((col) => `${quoteIdent(col)} ${colTypes.get(col) || "VARCHAR"}`).join(", ");
+  await conn.query(`CREATE OR REPLACE TEMP TABLE ${tmpName} (${colDefs})`);
+  try {
+    if (rows.length) {
+      const exprs = colOrder.map((col) => placeholderExpr(colTypes.get(col) || "VARCHAR")).join(", ");
+      const stmt = await conn.prepare(`INSERT INTO ${tmpName} VALUES (${exprs})`);
+      try {
+        for (const row of rows) {
+          const vals = colOrder.map((col) => prepareInsertParam(row[col], colTypes.get(col) || "VARCHAR"));
+          await stmt.query(...vals);
         }
       } finally {
         await stmt.close();
@@ -503,8 +683,15 @@ async function publishedClient(base, manifest, options, manifestId = null) {
   const draftStore = localDrafts
     ? createDraftStore({ dbName: options.draftDbName || "laceleaf-drafts", storage: options.storage ?? null })
     : null;
+  if (draftStore) {
+    await draftStore.recordLocation(base.href, editionId);
+  }
   const peerPatches = new Map();
   const watchListeners = new Set();
+  const baseRelations = new Set();
+  const baseTableCache = new Map();
+  const activeDraftTables = new Set();
+  const rewiredViews = new Set();
   let draftRevision = 0;
   let dbPromise = null;
 
@@ -521,6 +708,7 @@ async function publishedClient(base, manifest, options, manifestId = null) {
     await replaceReviewTable(conn, "draft_reviews", draftRows);
     await replaceReviewTable(conn, "peer_reviews", peerRows);
   }
+
   // Each relation sits where the live bucket's DuckDB has it: `read.*.stored` is "<schema>.<local>", and schema
   // names never contain dots (a project `alice.housing` is schema `alice__housing`).
   const stored = { ...(manifest.read?.relations || {}), ...(manifest.read?.status_relations || {}) };
@@ -531,6 +719,205 @@ async function publishedClient(base, manifest, options, manifestId = null) {
       return `${quoteIdent(where.slice(0, dot))}.${quoteIdent(where.slice(dot + 1))}`;
     }
     return relationRef(name);
+  }
+
+  function statusRelationForLayer(layer) {
+    const readStatuses = manifest.read?.status_relations || {};
+    for (const [statusName, info] of Object.entries(readStatuses)) {
+      if (info?.layer === layer && web.status_relations?.[statusName]) {
+        return statusName;
+      }
+    }
+    const fallback = `${layer}_status`;
+    if (web.status_relations?.[fallback]) {
+      return fallback;
+    }
+    return null;
+  }
+
+  async function loadBaseTableOnConn(conn, tableName) {
+    if (baseTableCache.has(tableName)) {
+      return baseTableCache.get(tableName);
+    }
+    const baseRef = `"_laceleaf_base".${quoteIdent(tableName)}`;
+    const desc = await queryConn(conn, `DESCRIBE ${baseRef}`);
+    const colOrder = desc.rows.map((r) => String(r[0]));
+    const colTypes = new Map(desc.rows.map((r) => [String(r[0]), String(r[1])]));
+    const data = await queryConn(conn, `SELECT * FROM ${baseRef}`);
+    const rows = data.rows.map((arr) => {
+      const obj = {};
+      for (let idx = 0; idx < data.columns.length; idx++) {
+        obj[data.columns[idx]] = arr[idx];
+      }
+      return obj;
+    });
+    const entry = { colOrder, colTypes, rows };
+    baseTableCache.set(tableName, entry);
+    return entry;
+  }
+
+  function computeDependentViews(editedTablesSet) {
+    if (editedTablesSet.size === 0) return [];
+    const rels = manifest.relations || {};
+    const candidates = new Map();
+    for (const [name, rel] of Object.entries(rels)) {
+      if (!rel || rel.policy !== "view") continue;
+      if (rel.meta?.status_for) continue;
+      if (!baseRelations.has(name)) continue;
+      const viewSql = typeof rel.meta?.bound_sql === "string" && rel.meta.bound_sql.trim()
+        ? rel.meta.bound_sql
+        : (typeof rel.meta?.sql === "string" && rel.meta.sql.trim() ? rel.meta.sql : null);
+      if (!viewSql) continue;
+      candidates.set(name, {
+        sql: viewSql,
+        deps: Array.isArray(rel.dependencies) ? rel.dependencies : [],
+      });
+    }
+    const dirty = new Set(editedTablesSet);
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const [name, info] of candidates.entries()) {
+        if (dirty.has(name)) continue;
+        if (info.deps.some((dep) => dirty.has(dep))) {
+          dirty.add(name);
+          changed = true;
+        }
+      }
+    }
+    const affected = new Set([...dirty].filter((name) => candidates.has(name)));
+    const ordered = [];
+    const visited = new Set();
+    const visit = (name) => {
+      if (visited.has(name) || !affected.has(name)) return;
+      visited.add(name);
+      const info = candidates.get(name);
+      for (const dep of info.deps) {
+        if (affected.has(dep)) visit(dep);
+      }
+      ordered.push({ name, sql: info.sql });
+    };
+    for (const name of [...affected].sort()) {
+      visit(name);
+    }
+    return ordered;
+  }
+
+  async function writeDraftEditsAndViews(conn) {
+    const rawEdits = draftStore ? await draftStore.loadEdits(editionId) : [];
+    const collapsed = collapseTableEdits(rawEdits);
+    const editsByTable = new Map();
+    for (const edit of collapsed) {
+      let list = editsByTable.get(edit.table);
+      if (!list) {
+        list = [];
+        editsByTable.set(edit.table, list);
+      }
+      list.push(edit);
+    }
+    const nextDraftTables = new Set(editsByTable.keys());
+
+    // Restore any tables that are no longer edited
+    for (const table of [...activeDraftTables]) {
+      if (!nextDraftTables.has(table)) {
+        if (baseRelations.has(table)) {
+          await conn.query(
+            `CREATE OR REPLACE VIEW ${sqlRef(table)} AS SELECT * FROM "_laceleaf_base".${quoteIdent(table)}`,
+          );
+        } else {
+          await conn.query(`DROP VIEW IF EXISTS ${sqlRef(table)}`);
+        }
+        await conn.query(`DROP TABLE IF EXISTS "_laceleaf_draft".${quoteIdent(table)}`).catch(() => {});
+        activeDraftTables.delete(table);
+      }
+    }
+
+    // Materialize each currently edited table into "_laceleaf_draft"
+    for (const [table, entries] of editsByTable.entries()) {
+      const keyCols = entries[0].key;
+      const hasBase = baseRelations.has(table);
+      const baseData = hasBase ? await loadBaseTableOnConn(conn, table) : null;
+      const baseColOrder = baseData ? [...baseData.colOrder] : [];
+      const colTypes = baseData ? new Map(baseData.colTypes) : new Map();
+      const rowMap = new Map();
+      if (baseData) {
+        for (const baseRow of baseData.rows) {
+          const ck = canonicalKey(extractKeyFromRow(baseRow, keyCols));
+          rowMap.set(ck, { ...baseRow });
+        }
+      }
+      let localSeq = 1;
+      const hasUnitRefCol = colTypes.has("unit_ref");
+      for (const edit of entries) {
+        for (const dk of edit.delete_keys) {
+          rowMap.delete(canonicalKey(dk));
+        }
+        for (const editRow of edit.rows) {
+          const ck = canonicalKey(extractKeyFromRow(editRow, keyCols));
+          const existing = rowMap.get(ck);
+          if (edit.partial && existing) {
+            rowMap.set(ck, { ...existing, ...editRow });
+          } else {
+            const nextRow = { ...editRow };
+            if (hasUnitRefCol && nextRow.unit_ref === undefined) {
+              nextRow.unit_ref = existing?.unit_ref ?? `${table}:draft.${localSeq++}`;
+            }
+            rowMap.set(ck, nextRow);
+          }
+        }
+      }
+
+      const mergedRows = [...rowMap.values()];
+      const colOrder = [...baseColOrder];
+      const seenCols = new Set(colOrder);
+      for (const row of mergedRows) {
+        for (const col of Object.keys(row)) {
+          if (!seenCols.has(col)) {
+            seenCols.add(col);
+            colOrder.push(col);
+          }
+        }
+      }
+      if (colOrder.length === 0) {
+        for (const col of keyCols) {
+          if (!seenCols.has(col)) {
+            seenCols.add(col);
+            colOrder.push(col);
+          }
+        }
+      }
+      for (const col of colOrder) {
+        if (!colTypes.has(col)) {
+          colTypes.set(col, inferSqlType(col, mergedRows));
+        }
+      }
+
+      await materializeDraftTable(conn, table, colOrder, colTypes, mergedRows);
+      const target = sqlRef(table);
+      await conn.query(`CREATE SCHEMA IF NOT EXISTS ${target.slice(0, target.indexOf('"."') + 1)}`);
+      await conn.query(`CREATE OR REPLACE VIEW ${target} AS SELECT * FROM "_laceleaf_draft".${quoteIdent(table)}`);
+      activeDraftTables.add(table);
+    }
+
+    // Re-wire dependent views (transitive closure in topological order) and restore un-affected views
+    const dependentViews = computeDependentViews(nextDraftTables);
+    const nextRewiredSet = new Set(dependentViews.map((v) => v.name));
+    for (const viewName of [...rewiredViews]) {
+      if (!nextRewiredSet.has(viewName)) {
+        if (baseRelations.has(viewName)) {
+          await conn.query(
+            `CREATE OR REPLACE VIEW ${sqlRef(viewName)} AS SELECT * FROM "_laceleaf_base".${quoteIdent(viewName)}`,
+          );
+        }
+        rewiredViews.delete(viewName);
+      }
+    }
+    for (const { name, sql } of dependentViews) {
+      const target = sqlRef(name);
+      await conn.query(`CREATE SCHEMA IF NOT EXISTS ${target.slice(0, target.indexOf('"."') + 1)}`);
+      await conn.query(`CREATE OR REPLACE VIEW ${target} AS ${sql}`);
+      rewiredViews.add(name);
+    }
   }
 
   async function open() {
@@ -546,6 +933,7 @@ async function publishedClient(base, manifest, options, manifestId = null) {
     await db.open({ filesystem: { reliableHeadRequests: true, allowFullHTTPReads: true, forceFullHTTPReads: false } });
     const conn = await db.connect();
     const tables = { ...(web.relations || {}), ...(web.status_relations || {}) };
+    await conn.query(`CREATE SCHEMA IF NOT EXISTS "_laceleaf_base"`);
     let i = 0;
     const register = async (name, key) => {
       const file = `laceleaf-${i++}.parquet`;
@@ -553,9 +941,12 @@ async function publishedClient(base, manifest, options, manifestId = null) {
       return `SELECT * FROM read_parquet('${file}')`;
     };
     for (const [name, key] of Object.entries(tables)) {
+      const baseRef = `"_laceleaf_base".${quoteIdent(name)}`;
+      await conn.query(`CREATE VIEW ${baseRef} AS ${await register(name, key)}`);
+      baseRelations.add(name);
       const target = sqlRef(name);
       await conn.query(`CREATE SCHEMA IF NOT EXISTS ${target.slice(0, target.indexOf('"."') + 1)}`);
-      await conn.query(`CREATE VIEW ${target} AS ${await register(name, key)}`);
+      await conn.query(`CREATE VIEW ${target} AS SELECT * FROM ${baseRef}`);
     }
     if (web.citations) {
       await conn.query(`CREATE SCHEMA IF NOT EXISTS "_laceleaf_web"`);
@@ -563,6 +954,9 @@ async function publishedClient(base, manifest, options, manifestId = null) {
     }
     if (localDrafts || peerPatches.size > 0) {
       await writeReviewTables(conn);
+    }
+    if (localDrafts) {
+      await writeDraftEditsAndViews(conn);
     }
     return conn;
   }
@@ -576,6 +970,19 @@ async function publishedClient(base, manifest, options, manifestId = null) {
     return job;
   }
 
+  function runConnTask(fn) {
+    const job = queue.then(async () => {
+      if (!dbPromise) {
+        dbPromise = open();
+        dbPromise.catch(() => { dbPromise = null; });
+      }
+      const conn = await dbPromise;
+      return fn(conn);
+    });
+    queue = job.catch(() => {});
+    return job;
+  }
+
   function syncDraftTables() {
     if (!dbPromise || (!localDrafts && peerPatches.size === 0)) return Promise.resolve();
     const job = queue.then(async () => {
@@ -583,6 +990,9 @@ async function publishedClient(base, manifest, options, manifestId = null) {
       let conn;
       try { conn = await dbPromise; } catch { return; }
       await writeReviewTables(conn);
+      if (localDrafts) {
+        await writeDraftEditsAndViews(conn);
+      }
     });
     queue = job.catch(() => {});
     return job;
@@ -594,27 +1004,7 @@ async function publishedClient(base, manifest, options, manifestId = null) {
       dbPromise.catch(() => { dbPromise = null; });
     }
     const conn = await dbPromise;
-    if (params != null && !Array.isArray(params)) {
-      throw new Error("a published edition takes positional params (an array), not named ones");
-    }
-    // Stream record batches and stop once `limit` rows are in hand, so a large result is never materialised.
-    const stmt = params && params.length ? await conn.prepare(sql) : null;
-    const rows = [];
-    let fields = null;
-    try {
-      const reader = stmt ? await stmt.send(...params) : await conn.send(sql);
-      for await (const batch of reader) {
-        fields ??= batch.schema.fields;
-        for (let r = 0; r < batch.numRows && rows.length < limit; r++) {
-          rows.push(fields.map((f, c) => jsonValue(batch.getChildAt(c).get(r), f.type)));
-        }
-        if (rows.length >= limit) { await reader.cancel?.(); break; }
-      }
-      fields ??= reader.schema?.fields ?? [];
-    } finally {
-      if (stmt) await stmt.close();
-    }
-    return { columns: fields.map((f) => f.name), rows };
+    return queryConn(conn, sql, params, limit);
   }
 
   // Relations that hold files: the ones with unit_ref and blob columns. Found once.
@@ -743,12 +1133,165 @@ async function publishedClient(base, manifest, options, manifestId = null) {
       triggerCsvDownload(csv, outName);
       return { csv, filename: outName };
     },
-    async save() {
-      throw readOnlyError("save");
+    async save(table, rows = [], { key, partial = false, deleteKeys = [], expectedUnitRefs = null, reviewer } = {}) {
+      if (!localDrafts) {
+        throw readOnlyError("save");
+      }
+      if (typeof table !== "string" || !table.trim()) {
+        throw makeClientError("invalid_argument", "table name is required");
+      }
+      const low = table.toLowerCase();
+      if (table.startsWith("_") || low === "reviews" || low === "review_samples") {
+        throw makeClientError("forbidden", `cannot write to internal or managed relation ${JSON.stringify(table)}`);
+      }
+      const relDesc = manifest.relations?.[table] ?? null;
+      if (relDesc) {
+        if (relDesc.kind === "internal" || relDesc.meta?.status_for || relDesc.meta?.file_meta_for) {
+          throw makeClientError("forbidden", `cannot write to internal relation ${JSON.stringify(table)}`);
+        }
+        if (relDesc.policy !== "keyed") {
+          throw makeClientError(
+            "policy_violation",
+            `${JSON.stringify(table)} is a ${JSON.stringify(relDesc.policy)} relation, not a keyed table`,
+          );
+        }
+      }
+      if (typeof partial !== "boolean") {
+        throw makeClientError("invalid_argument", `partial must be a boolean, not ${JSON.stringify(partial)}`);
+      }
+      const rowList = rows == null ? [] : rows;
+      if (!Array.isArray(rowList) || !rowList.every(isPlainObject)) {
+        throw makeClientError("invalid_argument", "rows must be an array of objects");
+      }
+      const deleteList = deleteKeys == null ? [] : deleteKeys;
+      if (!Array.isArray(deleteList)) {
+        throw makeClientError("invalid_argument", "deleteKeys must be an array");
+      }
+      if (rowList.length === 0 && deleteList.length === 0) {
+        throw makeClientError("invalid_argument", "rows or deleteKeys must be non-empty");
+      }
+
+      const existingEdits = await draftStore.loadEdits(editionId);
+      const priorTableEdits = existingEdits.filter((e) => e.table === table);
+      const callerKey = parseClientKeySpec(key);
+      const manifestKeys = Array.isArray(relDesc?.keys) && relDesc.keys.length ? [...relDesc.keys] : null;
+      const priorKeys = priorTableEdits.length ? [...priorTableEdits[0].key] : null;
+      const expectedKeys = manifestKeys ?? priorKeys;
+      if (expectedKeys && callerKey) {
+        if (expectedKeys.length !== callerKey.length || expectedKeys.some((c, i) => c !== callerKey[i])) {
+          throw makeClientError(
+            "key_differs",
+            `${JSON.stringify(table)} is keyed by ${JSON.stringify(expectedKeys)}, not ${JSON.stringify(callerKey)}`,
+          );
+        }
+      }
+      const resolvedKey = callerKey ?? expectedKeys;
+      if (!resolvedKey || resolvedKey.length === 0) {
+        throw makeClientError("invalid_argument", `key is required when creating new table ${JSON.stringify(table)}`);
+      }
+      if (!relDesc && priorTableEdits.length === 0 && rowList.length === 0 && deleteList.length > 0) {
+        throw makeClientError("unknown_name", `there is no table named ${JSON.stringify(table)} in this edition`);
+      }
+
+      const normDeleteKeys = deleteList.map((dk) => normalizeClientDeleteKey(dk, resolvedKey));
+      const touched = new Map();
+      for (const r of rowList) {
+        const kv = extractKeyFromRow(r, resolvedKey);
+        const ck = canonicalKey(kv);
+        if (!touched.has(ck)) touched.set(ck, kv);
+      }
+      for (const dk of normDeleteKeys) {
+        const ck = canonicalKey(dk);
+        if (!touched.has(ck)) touched.set(ck, dk);
+      }
+
+      // Capture published base unit_refs and existing base keys
+      let baseData = null;
+      if (web.relations?.[table]) {
+        baseData = await runConnTask((conn) => loadBaseTableOnConn(conn, table));
+      }
+      const baseUnitRefByKey = new Map();
+      const effectiveKeys = new Set();
+      if (baseData) {
+        const hasUnitRef = baseData.colTypes.has("unit_ref");
+        for (const baseRow of baseData.rows) {
+          const ck = canonicalKey(extractKeyFromRow(baseRow, resolvedKey));
+          effectiveKeys.add(ck);
+          baseUnitRefByKey.set(ck, hasUnitRef && baseRow.unit_ref != null ? String(baseRow.unit_ref) : null);
+        }
+      }
+      for (const collapsed of collapseTableEdits(priorTableEdits)) {
+        for (const dk of collapsed.delete_keys) {
+          effectiveKeys.delete(canonicalKey(dk));
+        }
+        for (const r of collapsed.rows) {
+          effectiveKeys.add(canonicalKey(extractKeyFromRow(r, resolvedKey)));
+        }
+      }
+
+      let inserted = 0;
+      let updated = 0;
+      let deleted = 0;
+      for (const r of rowList) {
+        const ck = canonicalKey(extractKeyFromRow(r, resolvedKey));
+        if (effectiveKeys.has(ck)) {
+          updated += 1;
+        } else {
+          inserted += 1;
+          effectiveKeys.add(ck);
+        }
+      }
+      for (const dk of normDeleteKeys) {
+        const ck = canonicalKey(dk);
+        if (effectiveKeys.has(ck)) {
+          deleted += 1;
+          effectiveKeys.delete(ck);
+        }
+      }
+
+      const resolvedExpectedUnitRefs = expectedUnitRefs != null
+        ? expectedUnitRefs
+        : [...touched.entries()].map(([ck, kv]) => [kv, baseUnitRefByKey.has(ck) ? baseUnitRefByKey.get(ck) : null]);
+
+      const effectiveReviewer = reviewer !== undefined ? String(reviewer) : defaultReviewer;
+      const editedAt = new Date().toISOString();
+      const entry = normalizeEditEntry(
+        {
+          table,
+          key: resolvedKey,
+          rows: rowList,
+          partial,
+          delete_keys: normDeleteKeys,
+          expected_unit_refs: resolvedExpectedUnitRefs,
+          reviewer: effectiveReviewer,
+          edited_at: editedAt,
+        },
+        defaultReviewer,
+        editedAt,
+      );
+      await draftStore.appendEdit(editionId, entry);
+      await syncDraftTables();
+      notifyDraftChange();
+      return { local: true, inserted, updated, deleted, entry };
     },
-    async review(layer, target, verdict, { aspect = "", note = "", reviewer, sample = null } = {}) {
+    async review(layer, target, verdict, { aspect = "", note = "", reviewer, sample = null, expectedResultsSig } = {}) {
       if (!localDrafts) {
         throw readOnlyError("review");
+      }
+      let resolvedSig = null;
+      if (expectedResultsSig !== undefined) {
+        resolvedSig = expectedResultsSig;
+      } else {
+        const statusName = statusRelationForLayer(layer);
+        if (statusName) {
+          const { rows } = await run(
+            `SELECT results_sig FROM ${sqlRef(statusName)} WHERE unit_ref = ? AND state IN ('done', 'nothing_found') LIMIT 1`,
+            [target],
+          );
+          if (rows.length > 0) {
+            resolvedSig = rows[0][0] == null ? "" : String(rows[0][0]);
+          }
+        }
       }
       const entry = normalizeReviewEntry(
         {
@@ -760,6 +1303,7 @@ async function publishedClient(base, manifest, options, manifestId = null) {
           reviewer: reviewer !== undefined ? reviewer : defaultReviewer,
           sample,
           reviewed_at: new Date().toISOString(),
+          expected_results_sig: resolvedSig,
         },
         defaultReviewer,
       );
@@ -772,23 +1316,48 @@ async function publishedClient(base, manifest, options, manifestId = null) {
     async draftReviews() {
       return draftStore ? draftStore.load(editionId) : [];
     },
+    /** Return the full append-only local draft table edit log (`exportPatch` collapses edits per table). */
+    async draftEdits() {
+      return draftStore ? draftStore.loadEdits(editionId) : [];
+    },
+    /** Return unexported drafts stored for any OTHER edition at this same published base URL. */
+    async priorEditionDrafts() {
+      if (!draftStore) return [];
+      const editions = await draftStore.listEditions(base.href);
+      const prior = [];
+      for (const otherId of editions) {
+        if (otherId === editionId) continue;
+        const rawReviews = await draftStore.load(otherId);
+        const rawEdits = await draftStore.loadEdits(otherId);
+        const reviews = collapseLatestReviews(rawReviews);
+        const edits = collapseTableEdits(rawEdits);
+        if (reviews.length > 0 || edits.length > 0) {
+          prior.push({ editionId: otherId, reviews, edits });
+        }
+      }
+      return prior;
+    },
     async clearDrafts() {
       if (!localDrafts) {
         throw readOnlyError("clearDrafts");
       }
       await draftStore.clear(editionId);
+      await draftStore.clearEdits(editionId);
       await syncDraftTables();
       notifyDraftChange();
       return { cleared: true };
     },
     async exportPatch({ reviewer } = {}) {
       const reviews = draftStore ? await draftStore.load(editionId) : [];
+      const rawEdits = draftStore ? await draftStore.loadEdits(editionId) : [];
       const effectiveReviewer = reviewer !== undefined ? String(reviewer) : defaultReviewer;
+      const collapsedEdits = collapseTableEdits(rawEdits);
       const normalized = normalizePatch({
         format: PATCH_FORMAT,
         base_edition: editionId,
         reviewer: effectiveReviewer,
         created_at: new Date().toISOString(),
+        edits: collapsedEdits,
         reviews,
       });
       return { ...normalized, reviews: collapseLatestReviews(normalized.reviews) };
@@ -899,10 +1468,13 @@ export {
   PATCH_FORMAT,
   REVIEW_VERDICTS,
   collapseLatestReviews,
+  collapseTableEdits,
   comparePatches,
   createDraftStore,
   decodePatchUrl,
   encodePatchUrl,
+  normalizeEditEntry,
   normalizePatch,
+  normalizeReviewEntry,
   readPatchFromFile,
 };

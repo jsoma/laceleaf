@@ -1,4 +1,4 @@
-"""Node 22 and headless Chromium tests for Slice 4 client-side `laceleaf-patch@1` local drafts."""
+"""Node 22 and headless Chromium tests for `laceleaf-patch@2` client-side local drafts."""
 from __future__ import annotations
 
 import contextlib
@@ -35,6 +35,40 @@ needs_browser = pytest.mark.skipif(
     reason="node, playwright-core, or chromium not available",
 )
 
+GOLDEN_PATCH_V2 = {
+    "format": "laceleaf-patch@2",
+    "base_edition": "field-copy",
+    "reviewer": "Sam",
+    "created_at": "2026-12-20T12:00:00Z",
+    "edits": [
+        {
+            "table": "labels",
+            "key": ["page", "code"],
+            "rows": [{"page": 7, "code": "007", "label": "Café"}],
+            "partial": False,
+            "delete_keys": [[7, "old"]],
+            "expected_unit_refs": [[[7, "007"], None], [[7, "old"], "labels:1.0"]],
+            "reviewer": "Sam",
+            "edited_at": "2026-12-20T11:59:00Z",
+            "extra": {"keep": True},
+        }
+    ],
+    "reviews": [
+        {
+            "layer": "ex",
+            "target": "src:3.0",
+            "verdict": "correct",
+            "aspect": "",
+            "note": "No names",
+            "reviewer": "Sam",
+            "sample": None,
+            "reviewed_at": "2026-12-20T11:58:00Z",
+            "expected_results_sig": "",
+            "extra": {"keep": True},
+        }
+    ],
+}
+
 
 @laceleaf.tool(columns={"vendor": "cite"})
 def find_vendor(page):
@@ -45,7 +79,7 @@ def find_vendor(page):
         return {"vendor": page.cite("Axon Enterprise")}
     if "Motorola" in text:
         return {"vendor": page.cite("Motorola Solutions")}
-    return None
+    return []
 
 
 def _run_node(script: str, extra_env: dict[str, str] | None = None) -> dict:
@@ -96,20 +130,40 @@ def test_patch_asset_is_bundled_and_listed() -> None:
 
 
 @needs_node
-def test_normalize_patch_validation() -> None:
+def test_normalize_patch_validation_and_unknown_key_preservation() -> None:
     script = r"""
     const mod = await import(process.env.PATCH_MOD);
     const clientMod = await import(process.env.CLIENT_MOD);
-    const { PATCH_FORMAT, REVIEW_VERDICTS, normalizePatch } = mod;
+    const { PATCH_FORMAT, REVIEW_VERDICTS, normalizePatch, normalizeEditEntry, normalizeReviewEntry } = mod;
 
     const normalized = normalizePatch({
       format: PATCH_FORMAT,
       base_edition: "ed-123",
       reviewer: "alice",
       created_at: "2026-05-01T12:00:00.000Z",
-      edits: [{ table: "items", key: 1, patch: { name: "fixed" } }],
+      future_top: { version: 3 },
+      edits: [
+        {
+          table: "people",
+          key: "id",
+          rows: [{ id: 1, name: "Alice" }],
+          expected_unit_refs: { "1": "people:1.0" },
+          confidence: 0.95,
+        },
+        {
+          table: "labels",
+          key: ["page", "code"],
+          rows: [{ page: 7, code: "007", label: "Café" }],
+          partial: true,
+          delete_keys: [[7, "old"]],
+          expected_unit_refs: [[[7, "007"], null], [[7, "old"], "labels:1.0"]],
+          reviewer: "bob",
+          edited_at: "2026-05-01T12:04:00.000Z",
+          extra: { keep: true },
+        },
+      ],
       reviews: [
-        { layer: "extracted", target: "extracted:1.0", verdict: "correct" },
+        { layer: "extracted", target: "extracted:1.0", verdict: "correct", confidence: 0.9 },
         {
           layer: "extracted",
           target: "extracted:2.0",
@@ -119,6 +173,14 @@ def test_normalize_patch_validation() -> None:
           reviewer: "bob",
           sample: "s1",
           reviewed_at: "2026-05-01T12:05:00.000Z",
+          expected_results_sig: "",
+          extra: { keep: true },
+        },
+        {
+          layer: "extracted",
+          target: "extracted:3.0",
+          verdict: "correct",
+          expected_results_sig: "sig-abc",
         },
       ],
     });
@@ -131,6 +193,7 @@ def test_normalize_patch_validation() -> None:
 
     const errors = {
       nonObject: captureErr(() => normalizePatch("bad")),
+      rejectV1: captureErr(() => normalizePatch({ format: "laceleaf-patch@1", reviews: [] })),
       badFormat: captureErr(() => normalizePatch({ format: "laceleaf-patch@99", reviews: [] })),
       badVerdict: captureErr(() => normalizePatch({
         format: PATCH_FORMAT,
@@ -140,47 +203,87 @@ def test_normalize_patch_validation() -> None:
         format: PATCH_FORMAT,
         reviews: [{ layer: "found", target: "found:1.0", verdict: "ok" }],
       })),
-      oldVerdictWrong: captureErr(() => normalizePatch({
-        format: PATCH_FORMAT,
-        reviews: [{ layer: "found", target: "found:1.0", verdict: "wrong" }],
+      falsyAspectZero: captureErr(() => normalizeReviewEntry({
+        layer: "found", target: "found:1.0", verdict: "correct", aspect: 0,
       })),
-      oldVerdictUnsure: captureErr(() => normalizePatch({
-        format: PATCH_FORMAT,
-        reviews: [{ layer: "found", target: "found:1.0", verdict: "unsure" }],
+      falsyNoteFalse: captureErr(() => normalizeReviewEntry({
+        layer: "found", target: "found:1.0", verdict: "correct", note: false,
       })),
-      oldVerdictRetracted: captureErr(() => normalizePatch({
-        format: PATCH_FORMAT,
-        reviews: [{ layer: "found", target: "found:1.0", verdict: "retracted" }],
+      falsyReviewerZero: captureErr(() => normalizeReviewEntry({
+        layer: "found", target: "found:1.0", verdict: "correct", reviewer: 0,
       })),
-      missingLayer: captureErr(() => normalizePatch({
-        format: PATCH_FORMAT,
-        reviews: [{ layer: "  ", target: "found:1.0", verdict: "correct" }],
+      badResultsSigZero: captureErr(() => normalizeReviewEntry({
+        layer: "found", target: "found:1.0", verdict: "correct", expected_results_sig: 0,
       })),
-      missingTarget: captureErr(() => normalizePatch({
-        format: PATCH_FORMAT,
-        reviews: [{ layer: "found", target: "", verdict: "correct" }],
+      badResultsSigFalse: captureErr(() => normalizeReviewEntry({
+        layer: "found", target: "found:1.0", verdict: "correct", expected_results_sig: false,
       })),
+      missingLayer: captureErr(() => normalizeReviewEntry({ layer: "  ", target: "found:1.0", verdict: "correct" })),
+      missingTarget: captureErr(() => normalizeReviewEntry({ layer: "found", target: "", verdict: "correct" })),
       badReviewsType: captureErr(() => normalizePatch({ format: PATCH_FORMAT, reviews: {} })),
+      badEditsType: captureErr(() => normalizePatch({ format: PATCH_FORMAT, edits: {} })),
+      editEmptyOps: captureErr(() => normalizeEditEntry({ table: "t", key: ["id"], rows: [], delete_keys: [] })),
+      editBadPartial: captureErr(() => normalizeEditEntry({ table: "t", key: ["id"], rows: [{ id: 1 }], partial: "false" })),
+      editMissingKeyCol: captureErr(() => normalizeEditEntry({ table: "t", key: ["id"], rows: [{ name: "x" }] })),
+      editBadCompositeDelete: captureErr(() => normalizeEditEntry({ table: "t", key: ["a", "b"], delete_keys: [[1]] })),
+      editDupExpectedRef: captureErr(() => normalizeEditEntry({
+        table: "t",
+        key: ["id"],
+        rows: [{ id: 1 }],
+        expected_unit_refs: [[1, "t:1.0"], [1, "t:2.0"]],
+      })),
+      editBadExpectedRefVal: captureErr(() => normalizeEditEntry({
+        table: "t",
+        key: ["id"],
+        rows: [{ id: 1 }],
+        expected_unit_refs: [[1, 42]],
+      })),
     };
 
     console.log(JSON.stringify({
       format: PATCH_FORMAT,
       verdicts: REVIEW_VERDICTS,
-      reexported: clientMod.PATCH_FORMAT === PATCH_FORMAT && typeof clientMod.normalizePatch === "function",
+      reexported:
+        clientMod.PATCH_FORMAT === PATCH_FORMAT
+        && typeof clientMod.normalizePatch === "function"
+        && typeof clientMod.normalizeEditEntry === "function"
+        && typeof clientMod.collapseTableEdits === "function",
       normalized,
       minimal,
       errors,
     }));
     """
     res = _run_node(script)
-    assert res["format"] == "laceleaf-patch@1"
+    assert res["format"] == "laceleaf-patch@2"
     assert res["verdicts"] == ["correct", "incorrect", "uncertain", "cleared"]
     assert res["reexported"] is True
 
     norm = res["normalized"]
     assert norm["base_edition"] == "ed-123"
     assert norm["reviewer"] == "alice"
-    assert norm["edits"] == [{"table": "items", "key": 1, "patch": {"name": "fixed"}}]
+    assert norm["future_top"] == {"version": 3}
+    assert norm["edits"][0] == {
+        "table": "people",
+        "key": ["id"],
+        "rows": [{"id": 1, "name": "Alice"}],
+        "partial": False,
+        "delete_keys": [],
+        "expected_unit_refs": [["1", "people:1.0"]],
+        "reviewer": "alice",
+        "edited_at": "2026-05-01T12:00:00.000Z",
+        "confidence": 0.95,
+    }
+    assert norm["edits"][1] == {
+        "table": "labels",
+        "key": ["page", "code"],
+        "rows": [{"page": 7, "code": "007", "label": "Café"}],
+        "partial": True,
+        "delete_keys": [[7, "old"]],
+        "expected_unit_refs": [[[7, "007"], None], [[7, "old"], "labels:1.0"]],
+        "reviewer": "bob",
+        "edited_at": "2026-05-01T12:04:00.000Z",
+        "extra": {"keep": True},
+    }
     assert norm["reviews"][0] == {
         "layer": "extracted",
         "target": "extracted:1.0",
@@ -190,6 +293,8 @@ def test_normalize_patch_validation() -> None:
         "reviewer": "alice",
         "sample": None,
         "reviewed_at": "2026-05-01T12:00:00.000Z",
+        "expected_results_sig": None,
+        "confidence": 0.9,
     }
     assert norm["reviews"][1] == {
         "layer": "extracted",
@@ -200,18 +305,236 @@ def test_normalize_patch_validation() -> None:
         "reviewer": "bob",
         "sample": "s1",
         "reviewed_at": "2026-05-01T12:05:00.000Z",
+        "expected_results_sig": "",
+        "extra": {"keep": True},
     }
+    assert norm["reviews"][2]["expected_results_sig"] == "sig-abc"
 
     assert res["minimal"]["base_edition"] is None
     assert res["minimal"]["reviewer"] == ""
+    assert res["minimal"]["edits"] == []
     assert res["minimal"]["reviews"] == []
 
     for key, msg in res["errors"].items():
         assert msg is not None and len(msg) > 0, f"expected error for {key}"
-    for key in ("badVerdict", "oldVerdictOk", "oldVerdictWrong", "oldVerdictUnsure", "oldVerdictRetracted"):
-        assert "verdict" in res["errors"][key].lower()
+    assert "format" in res["errors"]["rejectV1"].lower()
     assert "format" in res["errors"]["badFormat"].lower()
     assert "target" in res["errors"]["missingTarget"].lower()
+
+
+@needs_node
+def test_golden_fixture_v2_lossless_round_trip() -> None:
+    script = r"""
+    const { normalizePatch, encodePatchUrl, decodePatchUrl, readPatchFromFile } = await import(process.env.PATCH_MOD);
+    const golden = JSON.parse(process.env.GOLDEN_JSON);
+
+    const normalized = normalizePatch(golden);
+    const hashUrl = await encodePatchUrl(golden);
+    const fromHash = await decodePatchUrl(hashUrl);
+    const fromJsonString = await readPatchFromFile(JSON.stringify(golden));
+    const fromBlob = await readPatchFromFile(new Blob([JSON.stringify(golden)], { type: "application/json" }));
+    const fromHashFile = await readPatchFromFile(hashUrl);
+
+    console.log(JSON.stringify({
+      normalized,
+      fromHash,
+      fromJsonString,
+      fromBlob,
+      fromHashFile,
+      hashUrl,
+    }));
+    """
+    res = _run_node(script, {"GOLDEN_JSON": json.dumps(GOLDEN_PATCH_V2)})
+    assert res["hashUrl"].startswith("#patch=")
+    for field in ("normalized", "fromHash", "fromJsonString", "fromBlob", "fromHashFile"):
+        assert res[field] == GOLDEN_PATCH_V2, f"mismatch in {field}"
+        assert res[field]["edits"][0]["extra"] == {"keep": True}
+        assert res[field]["reviews"][0]["extra"] == {"keep": True}
+        assert res[field]["reviews"][0]["expected_results_sig"] == ""
+        assert res[field]["edits"][0]["rows"][0]["page"] == 7
+        assert res[field]["edits"][0]["rows"][0]["code"] == "007"
+        assert res[field]["edits"][0]["rows"][0]["label"] == "Café"
+        assert res[field]["edits"][0]["expected_unit_refs"] == [[[7, "007"], None], [[7, "old"], "labels:1.0"]]
+
+
+@needs_node
+def test_collapse_table_edits_all_transitions() -> None:
+    script = r"""
+    const { collapseTableEdits } = await import(process.env.PATCH_MOD);
+
+    const log = [
+      // 1. Insert new key 10 then partial update -> single net full upsert with [10, null]
+      {
+        table: "people",
+        key: ["id"],
+        rows: [{ id: 10, name: "New", role: "Intern" }],
+        partial: false,
+        delete_keys: [],
+        base_unit_refs: [[10, null]],
+        reviewer: "alice",
+        edited_at: "2026-12-20T10:00:00Z",
+      },
+      {
+        table: "people",
+        key: ["id"],
+        rows: [{ id: 10, role: "Reporter" }],
+        partial: true,
+        delete_keys: [],
+        base_unit_refs: [[10, null]],
+        reviewer: "alice",
+        edited_at: "2026-12-20T10:01:00Z",
+      },
+      // 2. Insert new key 11 then delete -> net no-op (drops completely)
+      {
+        table: "people",
+        key: ["id"],
+        rows: [{ id: 11, name: "Temp" }],
+        partial: false,
+        delete_keys: [],
+        base_unit_refs: [[11, null]],
+        reviewer: "alice",
+        edited_at: "2026-12-20T10:02:00Z",
+      },
+      {
+        table: "people",
+        key: ["id"],
+        rows: [],
+        partial: false,
+        delete_keys: [11],
+        base_unit_refs: [[11, null]],
+        reviewer: "alice",
+        edited_at: "2026-12-20T10:03:00Z",
+      },
+      // 3. Existing key 1 updated twice with partial -> single merged partial upsert with [1, "people:1.0"]
+      {
+        table: "people",
+        key: ["id"],
+        rows: [{ id: 1, name: "Alice V2" }],
+        partial: true,
+        delete_keys: [],
+        base_unit_refs: [[1, "people:1.0"]],
+        reviewer: "alice",
+        edited_at: "2026-12-20T10:04:00Z",
+      },
+      {
+        table: "people",
+        key: ["id"],
+        rows: [{ id: 1, role: "Lead" }],
+        partial: true,
+        delete_keys: [],
+        base_unit_refs: [[1, "people:1.0"]],
+        reviewer: "alice",
+        edited_at: "2026-12-20T10:05:00Z",
+      },
+      // 4. Existing key 2 updated then deleted -> net delete with [2, "people:2.0"]
+      {
+        table: "people",
+        key: ["id"],
+        rows: [{ id: 2, name: "Bob V2" }],
+        partial: true,
+        delete_keys: [],
+        base_unit_refs: [[2, "people:2.0"]],
+        reviewer: "alice",
+        edited_at: "2026-12-20T10:06:00Z",
+      },
+      {
+        table: "people",
+        key: ["id"],
+        rows: [],
+        partial: false,
+        delete_keys: [2],
+        base_unit_refs: [[2, "people:2.0"]],
+        reviewer: "alice",
+        edited_at: "2026-12-20T10:07:00Z",
+      },
+      // 5. Existing key 3 deleted then re-inserted (even with partial: true) -> net full upsert with [3, "people:3.0"]
+      {
+        table: "people",
+        key: ["id"],
+        rows: [],
+        partial: false,
+        delete_keys: [3],
+        base_unit_refs: [[3, "people:3.0"]],
+        reviewer: "alice",
+        edited_at: "2026-12-20T10:08:00Z",
+      },
+      {
+        table: "people",
+        key: ["id"],
+        rows: [{ id: 3, name: "Carol Reborn", role: "Editor" }],
+        partial: true,
+        delete_keys: [],
+        base_unit_refs: [[3, "people:3.0"]],
+        reviewer: "alice",
+        edited_at: "2026-12-20T10:09:00Z",
+      },
+      // 6. Composite key table edited earlier (should sort before people due to earlier edited_at)
+      {
+        table: "labels",
+        key: ["page", "code"],
+        rows: [{ page: 7, code: "007", label: "First" }, { page: 7, code: "tmp", label: "DropMe" }],
+        partial: false,
+        delete_keys: [],
+        base_unit_refs: [[[7, "007"], null], [[7, "tmp"], null]],
+        reviewer: "sam",
+        edited_at: "2026-12-20T09:00:00Z",
+      },
+      {
+        table: "labels",
+        key: ["page", "code"],
+        rows: [{ page: 7, code: "007", label: "Café" }],
+        partial: true,
+        delete_keys: [[7, "tmp"], [7, "old"]],
+        base_unit_refs: [[[7, "007"], null], [[7, "tmp"], null], [[7, "old"], "labels:1.0"]],
+        reviewer: "sam",
+        edited_at: "2026-12-20T09:05:00Z",
+      },
+      // 7. Table whose only change is insert+delete -> completely omitted!
+      {
+        table: "ephemeral",
+        key: ["k"],
+        rows: [{ k: "x", v: 1 }],
+        partial: false,
+        base_unit_refs: [["x", null]],
+        edited_at: "2026-12-20T08:00:00Z",
+      },
+      {
+        table: "ephemeral",
+        key: ["k"],
+        delete_keys: ["x"],
+        base_unit_refs: [["x", null]],
+        edited_at: "2026-12-20T08:01:00Z",
+      },
+    ];
+
+    console.log(JSON.stringify({ collapsed: collapseTableEdits(log) }));
+    """
+    res = _run_node(script)
+    collapsed = res["collapsed"]
+    # Order: labels (09:05) then people full+deletes (10:09) then people partial (10:09); ephemeral dropped!
+    assert [e["table"] for e in collapsed] == ["labels", "people", "people"]
+
+    labels = collapsed[0]
+    assert labels["key"] == ["page", "code"]
+    assert labels["partial"] is False
+    assert labels["rows"] == [{"page": 7, "code": "007", "label": "Café"}]
+    assert labels["delete_keys"] == [[7, "old"]]
+    assert labels["expected_unit_refs"] == [[[7, "007"], None], [[7, "old"], "labels:1.0"]]
+
+    people_full = collapsed[1]
+    assert people_full["partial"] is False
+    assert people_full["rows"] == [
+        {"id": 10, "name": "New", "role": "Reporter"},
+        {"id": 3, "name": "Carol Reborn", "role": "Editor"},
+    ]
+    assert people_full["delete_keys"] == [2]
+    assert people_full["expected_unit_refs"] == [[10, None], [3, "people:3.0"], [2, "people:2.0"]]
+
+    people_partial = collapsed[2]
+    assert people_partial["partial"] is True
+    assert people_partial["rows"] == [{"id": 1, "name": "Alice V2", "role": "Lead"}]
+    assert people_partial["delete_keys"] == []
+    assert people_partial["expected_unit_refs"] == [[1, "people:1.0"]]
 
 
 @needs_node
@@ -224,6 +547,18 @@ def test_encode_decode_patch_url_and_payload_size() -> None:
       base_edition: "abc123",
       reviewer: "alice",
       created_at: "2026-05-01T12:00:00.000Z",
+      edits: [
+        {
+          table: "people",
+          key: ["id"],
+          rows: [{ id: 1, name: "José Café — 日本語" }],
+          partial: true,
+          delete_keys: [],
+          expected_unit_refs: [[1, "people:1.0"]],
+          reviewer: "alice",
+          edited_at: "2026-05-01T12:00:30.000Z",
+        },
+      ],
       reviews: [
         {
           layer: "found",
@@ -234,6 +569,7 @@ def test_encode_decode_patch_url_and_payload_size() -> None:
           reviewer: "alice",
           sample: "audit-1",
           reviewed_at: "2026-05-01T12:01:00.000Z",
+          expected_results_sig: null,
         },
       ],
     };
@@ -256,6 +592,7 @@ def test_encode_decode_patch_url_and_payload_size() -> None:
       base_edition: "a".repeat(64),
       reviewer: "alice",
       created_at: "2026-05-01T12:00:00.000Z",
+      edits: [],
       reviews: Array.from({ length: 50 }, (_, i) => ({
         layer: "extracted",
         target: `extracted:${i + 1}.0`,
@@ -265,6 +602,7 @@ def test_encode_decode_patch_url_and_payload_size() -> None:
         reviewer: "alice",
         sample: null,
         reviewed_at: `2026-05-01T12:${String(i).padStart(2, "0")}:00.000Z`,
+        expected_results_sig: null,
       })),
     };
     const rawFiftyBytes = new TextEncoder().encode(JSON.stringify(fifty)).byteLength;
@@ -344,14 +682,10 @@ def test_compare_patches_semantics() -> None:
       reviewer: "alice",
       created_at: "2026-05-01T12:00:00.000Z",
       reviews: [
-        // Initially incorrect, then updated to correct -> latest verdict wins ("correct")
         { layer: "found", target: "found:1.0", verdict: "incorrect", aspect: "vendor", note: "first look" },
         { layer: "found", target: "found:1.0", verdict: "correct", aspect: "vendor", note: "double checked" },
-        // Disagreement with Bob
         { layer: "found", target: "found:2.0", verdict: "incorrect", aspect: "" },
-        // Only Alice
         { layer: "found", target: "found:3.0", verdict: "uncertain", aspect: "amount" },
-        // Cleared by Alice (should disappear from active verdicts)
         { layer: "found", target: "found:5.0", verdict: "correct", aspect: "" },
         { layer: "found", target: "found:5.0", verdict: "cleared", aspect: "" },
       ],
@@ -387,16 +721,68 @@ def test_compare_patches_semantics() -> None:
     assert all(x["mine"] is None for x in res["only_theirs"])
 
 
+def _assert_node_drafts_results(res: dict, edition_1: str) -> None:
+    assert res["roLocalDrafts"] is False
+    assert res["roEditionIsManifest"] is True and res["roEditionId"] == edition_1
+    assert res["roReviewErr"]["code"] == "read_only" and res["roSaveErr"]["code"] == "read_only"
+    assert res["policyErr"]["code"] == "policy_violation"
+    assert res["keyDiffersErr"]["code"] == "key_differs"
+    assert res["missingKeyErr"]["code"] == "invalid_argument"
+
+    assert res["kind"] == "published" and res["localDrafts"] is True
+    assert res["editionIsManifest"] is True and res["editionId"] == edition_1
+    assert res["s1"] == {"local": True, "inserted": 2, "updated": 0, "deleted": 0}
+    assert res["s2"] == {"local": True, "inserted": 0, "updated": 1, "deleted": 0}
+    assert res["s3"] == {"local": True, "inserted": 0, "updated": 0, "deleted": 1}
+    assert res["editLogCount"] == 3
+    assert res["r0"]["local"] is True and res["r0"]["review_id"] == 1
+    assert res["r1"]["local"] is True and res["r1"]["review_id"] == 2
+    assert res["r2"]["local"] is True and res["r2"]["review_id"] == 3
+    assert res["r2"]["entry"]["expected_results_sig"] == ""
+    assert res["draftLogCount"] == 5
+
+    exported = res["exported"]
+    assert exported["format"] == "laceleaf-patch@2"
+    assert exported["base_edition"] == edition_1 and exported["reviewer"] == "alice"
+    assert len(exported["edits"]) == 1
+    assert exported["edits"][0]["table"] == "notes"
+    assert exported["edits"][0]["rows"] == [{"id": 1, "text": "draft 1", "tag": "verified"}]
+    assert exported["edits"][0]["delete_keys"] == []
+    assert exported["edits"][0]["expected_unit_refs"] == [[1, None]]
+    assert [(r["target"], r["verdict"], r["note"], r["expected_results_sig"]) for r in exported["reviews"]] == [
+        ("found:1.0", "correct", "exact match", None),
+        ("found:2.0", "incorrect", "wrong company", ""),
+        ("found:9.0", "cleared", "withdrawn", None),
+    ]
+    assert res["downloadedFilename"] == "alice.json" and res["downloadedMatchesExport"] is True
+    assert res["shareUrl"].startswith("https://example.org/app/#patch=")
+    assert res["loadedSummary"] == {"agree": 1, "disagree": 1, "only_mine": 0, "only_theirs": 1, "total": 3}
+    assert res["directSummary"] == res["loadedSummary"]
+    assert res["watchCount"] == 10  # 3 saves + 5 reviews + 1 loadPeerPatch + 1 clearDrafts
+    assert len(res["prior"]) == 1 and res["prior"][0]["editionId"] == edition_1
+    assert len(res["prior"][0]["reviews"]) == 3 and len(res["prior"][0]["edits"]) == 1
+    assert res["priorAfterClear"] == []
+    assert res["afterClearReviewsCount"] == 0 and res["afterClearEditsCount"] == 0
+
+
 @needs_node
 def test_published_client_local_drafts_in_node(tmp_path: Path) -> None:
     pub = tmp_path / "pub"
     (pub / "manifests").mkdir(parents=True)
-    edition_id = "deadbeef" * 8
-    (pub / "latest").write_text(json.dumps({"version": 1, "manifest": edition_id}), encoding="utf-8")
-    (pub / "manifests" / f"{edition_id}.json").write_text(
-        json.dumps({"version": 1, "relations": {}, "read": {}, "web": {}}),
-        encoding="utf-8",
-    )
+    edition_1 = "deadbeef" * 8
+    edition_2 = "cafebabe" * 8
+    manifest_body = {
+        "version": 1,
+        "relations": {
+            "found": {"name": "found", "kind": "layer", "policy": "derived", "keys": [], "dependencies": []},
+            "people": {"name": "people", "kind": "table", "policy": "keyed", "keys": ["id"], "dependencies": []},
+        },
+        "read": {},
+        "web": {},
+    }
+    (pub / "latest").write_text(json.dumps({"version": 1, "manifest": edition_1}), encoding="utf-8")
+    (pub / "manifests" / f"{edition_1}.json").write_text(json.dumps(manifest_body), encoding="utf-8")
+    (pub / "manifests" / f"{edition_2}.json").write_text(json.dumps(manifest_body), encoding="utf-8")
 
     class Static(http.server.SimpleHTTPRequestHandler):
         def log_message(self, *args: object) -> None:
@@ -404,31 +790,43 @@ def test_published_client_local_drafts_in_node(tmp_path: Path) -> None:
 
     script = r"""
     const { connect, encodePatchUrl, PATCH_FORMAT } = await import(process.env.CLIENT_MOD);
+    const fs = await import("node:fs");
 
-    // 1. Default published client (localDrafts falsy) must remain read-only and keep edition === manifest
+    // 1. Default published client (localDrafts falsy) must remain read-only for both review() and save()
     const roClient = await connect(process.env.PUB_URL);
-    let roErr = null;
-    try {
-      await roClient.review("found", "found:1.0", "correct");
-    } catch (e) {
-      roErr = { code: e.code ?? null, message: String(e.message || e) };
-    }
+    const captureAsyncErr = async (fn) => {
+      try { await fn(); return null; }
+      catch (e) { return { code: e.code ?? null, message: String(e.message || e) }; }
+    };
+    const roReviewErr = await captureAsyncErr(() => roClient.review("found", "found:1.0", "correct"));
+    const roSaveErr = await captureAsyncErr(() => roClient.save("people", [{ id: 1, name: "Alice" }]));
 
-    // 2. Published client with localDrafts: true and in-memory storage
+    // 2. Shared custom storage adapter to test drafts + republish priorEditionDrafts() in Node
+    const sharedStorage = new Map();
     const client = await connect(process.env.PUB_URL, {
       localDrafts: true,
       reviewer: "alice",
-      storage: "memory",
+      storage: sharedStorage,
     });
 
     const watchEvents = [];
     const stopWatch = client.watch((rev) => watchEvents.push(rev));
 
+    // Reject save on non-keyed derived layer, wrong key, and missing key on brand-new table
+    const policyErr = await captureAsyncErr(() => client.save("found", [{ id: 1 }]));
+    const keyDiffersErr = await captureAsyncErr(() => client.save("people", [{ other: 1 }], { key: "other" }));
+    const missingKeyErr = await captureAsyncErr(() => client.save("brand_new", [{ id: 1 }]));
+
+    // Save local edits on a brand-new table (insert, partial update, insert+delete no-op)
+    const s1 = await client.save("notes", [{ id: 1, text: "draft 1" }, { id: 2, text: "temp" }], { key: "id" });
+    const s2 = await client.save("notes", [{ id: 1, tag: "verified" }], { partial: true });
+    const s3 = await client.save("notes", [], { deleteKeys: [2] });
+    const editLog = await client.draftEdits();
+
     // Update verdict on found:1.0 (incorrect -> correct) to verify exportPatch collapses to 1 latest entry
     const r0 = await client.review("found", "found:1.0", "incorrect", { aspect: "vendor", note: "initial" });
     const r1 = await client.review("found", "found:1.0", "correct", { aspect: "vendor", note: "exact match" });
-    const r2 = await client.review("found", "found:2.0", "incorrect", { note: "wrong company" });
-    // Clear found:9.0 (correct -> cleared) to verify exportPatch preserves the single cleared entry
+    const r2 = await client.review("found", "found:2.0", "incorrect", { note: "wrong company", expectedResultsSig: "" });
     await client.review("found", "found:9.0", "correct", { note: "temp" });
     await client.review("found", "found:9.0", "cleared", { note: "withdrawn" });
 
@@ -452,67 +850,67 @@ def test_published_client_local_drafts_in_node(tmp_path: Path) -> None:
     const loadedPeer = await client.loadPeerPatch(bobHash);
     const directCmp = await client.compareWith(bobPatch);
 
+    // Simulate republishing at the same URL before clearing edition 1 drafts
+    fs.writeFileSync(process.env.LATEST_PATH, JSON.stringify({ version: 2, manifest: process.env.EDITION_2 }));
+    const client2 = await connect(process.env.PUB_URL, {
+      localDrafts: true,
+      reviewer: "alice",
+      storage: sharedStorage,
+    });
+    const prior = await client2.priorEditionDrafts();
+
     await client.clearDrafts();
-    const afterClear = await client.draftReviews();
+    const afterClearReviews = await client.draftReviews();
+    const afterClearEdits = await client.draftEdits();
+    const priorAfterClear = await client2.priorEditionDrafts();
     stopWatch();
 
     console.log(JSON.stringify({
       roLocalDrafts: roClient.localDrafts,
       roEditionIsManifest: roClient.edition === roClient.manifest && typeof roClient.edition === "object",
       roEditionId: roClient.editionId,
-      roErr,
+      roReviewErr,
+      roSaveErr,
+      policyErr,
+      keyDiffersErr,
+      missingKeyErr,
       kind: client.kind,
       localDrafts: client.localDrafts,
       editionIsManifest: client.edition === client.manifest && typeof client.edition === "object",
       editionId: client.editionId,
+      s1: { local: s1.local, inserted: s1.inserted, updated: s1.updated, deleted: s1.deleted },
+      s2: { local: s2.local, inserted: s2.inserted, updated: s2.updated, deleted: s2.deleted },
+      s3: { local: s3.local, inserted: s3.inserted, updated: s3.updated, deleted: s3.deleted },
+      editLogCount: editLog.length,
       r0,
       r1,
       r2,
       draftLogCount: drafts.length,
       exported,
       downloadedFilename: downloaded.filename,
-      downloadedMatchesExport: JSON.parse(downloaded.json).reviews.length === 3,
+      downloadedMatchesExport: JSON.parse(downloaded.json).reviews.length === 3 && JSON.parse(downloaded.json).edits.length === 1,
       shareUrl,
       loadedSummary: loadedPeer.comparison.summary,
       directSummary: directCmp.summary,
       watchCount: watchEvents.length,
-      afterClearCount: afterClear.length,
+      prior,
+      priorAfterClear,
+      afterClearReviewsCount: afterClearReviews.length,
+      afterClearEditsCount: afterClearEdits.length,
     }));
     """
 
     with _serve(functools.partial(Static, directory=str(pub))) as origin:  # type: ignore[arg-type]
-        res = _run_node(script, {"PUB_URL": origin + "/"})
+        res = _run_node(
+            script,
+            {
+                "PUB_URL": origin + "/",
+                "LATEST_PATH": str(pub / "latest"),
+                "EDITION_2": edition_2,
+            },
+        )
 
-    assert res["roLocalDrafts"] is False
-    assert res["roEditionIsManifest"] is True
-    assert res["roEditionId"] == edition_id
-    assert res["roErr"]["code"] == "read_only"
-    assert "read-only" in res["roErr"]["message"]
-
-    assert res["kind"] == "published"
-    assert res["localDrafts"] is True
-    assert res["editionIsManifest"] is True
-    assert res["editionId"] == edition_id
-    assert res["r0"]["local"] is True and res["r0"]["review_id"] == 1
-    assert res["r1"]["local"] is True and res["r1"]["review_id"] == 2
-    assert res["r2"]["local"] is True and res["r2"]["review_id"] == 3
-    assert res["draftLogCount"] == 5
-    assert res["exported"]["format"] == "laceleaf-patch@1"
-    assert res["exported"]["base_edition"] == edition_id
-    assert res["exported"]["reviewer"] == "alice"
-    # Collapsed from 5 append-log entries to 3: found:1.0 (correct), found:2.0 (incorrect), found:9.0 (cleared)
-    assert [(r["target"], r["verdict"], r["note"]) for r in res["exported"]["reviews"]] == [
-        ("found:1.0", "correct", "exact match"),
-        ("found:2.0", "incorrect", "wrong company"),
-        ("found:9.0", "cleared", "withdrawn"),
-    ]
-    assert res["downloadedFilename"] == "alice.json"
-    assert res["downloadedMatchesExport"] is True
-    assert res["shareUrl"].startswith("https://example.org/app/#patch=")
-    assert res["loadedSummary"] == {"agree": 1, "disagree": 1, "only_mine": 0, "only_theirs": 1, "total": 3}
-    assert res["directSummary"] == res["loadedSummary"]
-    assert res["watchCount"] == 7  # 5 reviews + 1 loadPeerPatch + 1 clearDrafts
-    assert res["afterClearCount"] == 0
+    _assert_node_drafts_results(res, edition_1)
 
 
 BROWSER_E2E_PAGE = r"""<!doctype html>
@@ -530,7 +928,6 @@ window.__runPhase1 = async () => {
   const refs = found.rows.map((r) => r[0]);
 
   const trickyNote = "confirmed 'Flock' \\ path \u0000 '); DROP TABLE \"found\"; --";
-  // First mark incorrect then update to correct to verify draft_reviews collapses to 1 row
   await client.review("found", refs[0], "incorrect", { aspect: "vendor", note: "initial mistake" });
   const r1 = await client.review("found", refs[0], "correct", { aspect: "vendor", note: trickyNote });
   const r2 = await client.review("found", refs[1], "incorrect", { aspect: "vendor", note: "wrong vendor" });
@@ -539,7 +936,6 @@ window.__runPhase1 = async () => {
     'SELECT layer, target, verdict, aspect, note, reviewer FROM "draft_reviews" ORDER BY target',
   );
 
-  // Build Bob's peer patch (1 agree, 1 disagree, 1 Bob-only, including NUL + SQLi note) and encode as #patch=...
   const bobNote = "peer 'note' \\ \u0000 '); SELECT 1; --";
   const bobPatch = {
     format: PATCH_FORMAT,
@@ -577,16 +973,13 @@ window.__runPhase2AfterReload = async () => {
   const client = await connect("./pub/", { localDrafts: true, reviewer: "alice" });
   const persisted = await client.draftReviews();
 
-  // Query draft_reviews BEFORE any new mutations to prove lazy registration inside open() loads IndexedDB drafts!
   const sqlPersisted = await client.query(
     'SELECT target, verdict, reviewer, note FROM "draft_reviews" ORDER BY target',
   );
 
-  // Load Bob's peer patch straight from location.hash (#patch=...) without explicit name (defaults to patch.reviewer)
   const loaded = await client.loadPeerPatch(location.hash);
   const cmp = await client.compareWith(location.hash);
 
-  // Join published "found" layer with both "draft_reviews" and "peer_reviews" in real DuckDB-WASM!
   const joined = await client.query(`
     SELECT f.page, d.verdict AS alice_verdict, p.verdict AS bob_verdict,
            CASE
@@ -606,7 +999,6 @@ window.__runPhase2AfterReload = async () => {
     ["bob"],
   );
 
-  // Loading a second peer without explicit name must keep both Bob and Carol in peer_reviews
   const carolPatch = {
     format: PATCH_FORMAT,
     base_edition: client.editionId,
@@ -665,7 +1057,6 @@ const { chromium } = require(process.env.PLAYWRIGHT);
     await page.waitForFunction(() => window.__ready === true, null, { timeout: 30000 });
     const phase1 = await page.evaluate(() => window.__runPhase1());
 
-    // Reload the page with Bob's #patch=... hash in the URL to verify IndexedDB persistence + hash loading
     const urlWithHash = process.env.URL + phase1.bobHash;
     await page.goto("about:blank");
     await page.goto(urlWithHash);
@@ -691,14 +1082,12 @@ def _assert_e2e_results(p1: dict, p2: dict, expected_edition: str) -> None:
     assert p1["r2"]["local"] is True and p1["r2"]["review_id"] == 3
     assert p1["draftLogCount"] == 3
     assert "\x00" in p1["trickyNote"] and "DROP TABLE" in p1["trickyNote"]
-    # draft_reviews collapses the updated refs[0] review to 1 row and preserves NUL + quotes + SQLi text verbatim
     assert p1["sqlDrafts"]["rows"] == [
         ["found", p1["refs"][0], "correct", "vendor", p1["trickyNote"], "alice"],
         ["found", p1["refs"][1], "incorrect", "vendor", "wrong vendor", "alice"],
     ]
     assert p1["bobHash"].startswith("#patch=")
 
-    # Phase 2: full reload proved IndexedDB persisted drafts and DuckDB-WASM registered draft_reviews + peer_reviews
     assert p2["editionIsManifest"] is True and p2["editionId"] == expected_edition
     assert p2["persistedLogCount"] == 3
     assert p2["sqlPersisted"]["rows"] == [
@@ -714,7 +1103,7 @@ def _assert_e2e_results(p1: dict, p2: dict, expected_edition: str) -> None:
     ]
     assert "\x00" in p2["peerNote"] and p2["peerNote"] == p1["bobNote"]
     assert p2["peerReviewers"] == ["bob", "carol"]
-    assert p2["exportedFormat"] == "laceleaf-patch@1"
+    assert p2["exportedFormat"] == "laceleaf-patch@2"
     assert p2["exportedBaseEdition"] == expected_edition
     assert p2["exportedCount"] == 2
     assert p2["afterClearCount"] == 0
@@ -770,3 +1159,304 @@ def test_published_client_drafts_browser_e2e(tmp_path: Path) -> None:
 
     assert payload["errors"] == [], payload["errors"]
     _assert_e2e_results(payload["phase1"], payload["phase2"], expected_edition)
+
+
+V2_EDITS_E2E_PAGE = r"""<!doctype html>
+<html><head><meta charset="utf-8"></head>
+<body>
+<script type="module">
+import { connect, encodePatchUrl, decodePatchUrl, PATCH_FORMAT } from "./assets/laceleaf-client.js";
+
+const captureErr = async (fn) => {
+  try { await fn(); return null; }
+  catch (e) { return { code: e.code ?? null, message: String(e.message || e) }; }
+};
+
+window.__runEditsPhase1 = async () => {
+  const ro = await connect("./pub/");
+  const roSaveErr = await captureErr(() => ro.save("people", [{ id: 1, name: "Blocked" }]));
+
+  const client = await connect("./pub/", { localDrafts: true, reviewer: "alice" });
+  await client.clearDrafts();
+
+  // Policy checks on non-keyed relations
+  const derivedErr = await captureErr(() => client.save("items", [{ unit_ref: "x" }]));
+  const viewErr = await captureErr(() => client.save("labeled_items", [{ page: 1 }]));
+
+  // Snapshot base state through dependent views before editing
+  const basePeople = await client.query('SELECT id, name, role, unit_ref FROM "people" ORDER BY id');
+  const baseLabeled = await client.query('SELECT page, person_name, role FROM "labeled_items" ORDER BY page');
+  const baseSummary = await client.query('SELECT page, person_name, role FROM "labeled_summary" ORDER BY page');
+
+  // Perform local table edits: partial update id=1, delete id=2, insert id=3, insert+delete id=99 (no-op)
+  const s1 = await client.save("people", [{ id: 1, name: "Alice Updated" }], { partial: true });
+  const s2 = await client.save("people", [{ id: 3, name: "Carol", role: "Editor" }]);
+  const s3 = await client.save("people", [], { deleteKeys: [2] });
+  await client.save("people", [{ id: 99, name: "Transient", role: "Temp" }]);
+  await client.save("people", [], { deleteKeys: [99] });
+
+  // Immediately verify table + direct dependent view + transitive dependent view!
+  const afterPeople = await client.query('SELECT id, name, role FROM "people" ORDER BY id');
+  const afterLabeled = await client.query('SELECT page, person_name, role FROM "labeled_items" ORDER BY page');
+  const afterSummary = await client.query('SELECT page, person_name, role FROM "labeled_summary" ORDER BY page');
+
+  // Review a done unit, a nothing_found unit (expected_results_sig === ""), and an item row (null)
+  const statusRows = await client.query('SELECT unit_ref, state, results_sig, page FROM "items_status" ORDER BY page');
+  const doneUnit = statusRows.rows.find((r) => r[1] === "done");
+  const emptyUnit = statusRows.rows.find((r) => r[1] === "nothing_found");
+  const itemRowRef = (await client.query('SELECT unit_ref FROM "items" ORDER BY page LIMIT 1')).rows[0][0];
+
+  const revDone = await client.review("items", doneUnit[0], "correct", { note: "good extraction" });
+  const revEmpty = await client.review("items", emptyUnit[0], "correct", { note: "confirmed empty" });
+  const revItem = await client.review("items", itemRowRef, "uncertain", { aspect: "vendor", note: "check spelling" });
+
+  const exported = await client.exportPatch();
+  const roundTripped = await decodePatchUrl(await encodePatchUrl(exported));
+
+  return {
+    editionId: client.editionId,
+    roSaveErr,
+    derivedErr,
+    viewErr,
+    basePeople: basePeople.rows,
+    baseLabeled: baseLabeled.rows,
+    baseSummary: baseSummary.rows,
+    s1: { local: s1.local, inserted: s1.inserted, updated: s1.updated, deleted: s1.deleted },
+    s2: { local: s2.local, inserted: s2.inserted, updated: s2.updated, deleted: s2.deleted },
+    s3: { local: s3.local, inserted: s3.inserted, updated: s3.updated, deleted: s3.deleted },
+    afterPeople: afterPeople.rows,
+    afterLabeled: afterLabeled.rows,
+    afterSummary: afterSummary.rows,
+    doneUnit,
+    emptyUnit,
+    itemRowRef,
+    revDoneSig: revDone.entry.expected_results_sig,
+    revEmptySig: revEmpty.entry.expected_results_sig,
+    revItemSig: revItem.entry.expected_results_sig,
+    exported,
+    roundTripMatches: JSON.stringify(roundTripped) === JSON.stringify(exported),
+  };
+};
+
+window.__runEditsPhase2Reload = async () => {
+  const client = await connect("./pub/", { localDrafts: true, reviewer: "alice" });
+  // Query dependent view BEFORE any new save/review to prove open() materializes persisted edits + re-wires views
+  const reloadedLabeled = await client.query('SELECT page, person_name, role FROM "labeled_items" ORDER BY page');
+  const reloadedPeople = await client.query('SELECT id, name, role FROM "people" ORDER BY id');
+  return {
+    editionId: client.editionId,
+    reloadedLabeled: reloadedLabeled.rows,
+    reloadedPeople: reloadedPeople.rows,
+  };
+};
+
+window.__runEditsPhase3RepublishAndClear = async () => {
+  const client = await connect("./pub/", { localDrafts: true, reviewer: "alice" });
+  const prior = await client.priorEditionDrafts();
+  const ed2BasePeople = await client.query('SELECT id, name, role FROM "people" ORDER BY id');
+  const ed2BaseLabeled = await client.query('SELECT page, person_name, role FROM "labeled_items" ORDER BY page');
+
+  // Edit on edition 2, verify re-wired view updates, then clearDrafts() and verify full restoration!
+  await client.save("people", [{ id: 1, name: "Alice Ed2 Draft" }], { partial: true });
+  const ed2EditedLabeled = await client.query('SELECT page, person_name, role FROM "labeled_items" ORDER BY page');
+  const ed2EditedSummary = await client.query('SELECT page, person_name, role FROM "labeled_summary" ORDER BY page');
+
+  await client.clearDrafts();
+  const ed2RestoredPeople = await client.query('SELECT id, name, role FROM "people" ORDER BY id');
+  const ed2RestoredLabeled = await client.query('SELECT page, person_name, role FROM "labeled_items" ORDER BY page');
+  const ed2RestoredSummary = await client.query('SELECT page, person_name, role FROM "labeled_summary" ORDER BY page');
+
+  return {
+    editionId: client.editionId,
+    prior,
+    ed2BasePeople: ed2BasePeople.rows,
+    ed2BaseLabeled: ed2BaseLabeled.rows,
+    ed2EditedLabeled: ed2EditedLabeled.rows,
+    ed2EditedSummary: ed2EditedSummary.rows,
+    ed2RestoredPeople: ed2RestoredPeople.rows,
+    ed2RestoredLabeled: ed2RestoredLabeled.rows,
+    ed2RestoredSummary: ed2RestoredSummary.rows,
+  };
+};
+
+window.__ready = true;
+</script>
+</body></html>
+"""
+
+V2_EDITS_E2E_RUNNER = r"""
+const { chromium } = require(process.env.PLAYWRIGHT);
+(async () => {
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROME,
+    args: ["--no-sandbox", "--use-gl=angle", "--use-angle=swiftshader"],
+  });
+  try {
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    const errors = [];
+    page.on("pageerror", (e) => { errors.push(String(e)); console.error("PAGEERROR:", e); });
+    page.on("console", (msg) => { if (msg.type() === "error") console.error("CONSOLE:", msg.text()); });
+
+    await page.goto(process.env.URL);
+    await page.waitForFunction(() => window.__ready === true, null, { timeout: 30000 });
+    const phase1 = await page.evaluate(() => window.__runEditsPhase1());
+
+    // Reload same edition to prove IndexedDB edits + dependent views survive reload
+    await page.goto("about:blank");
+    await page.goto(process.env.URL);
+    await page.waitForFunction(() => window.__ready === true, null, { timeout: 30000 });
+    const phase2 = await page.evaluate(() => window.__runEditsPhase2Reload());
+
+    // Trigger Python server to republish a new edition at the exact same /pub/ URL
+    const repRes = await page.evaluate(async () => {
+      const r = await fetch("/__republish", { method: "POST" });
+      return r.json();
+    });
+
+    await page.goto("about:blank");
+    await page.goto(process.env.URL);
+    await page.waitForFunction(() => window.__ready === true, null, { timeout: 30000 });
+    const phase3 = await page.evaluate(() => window.__runEditsPhase3RepublishAndClear());
+
+    console.log(JSON.stringify({ phase1, phase2, repRes, phase3, errors }));
+  } finally {
+    await browser.close();
+  }
+})().catch((err) => { console.error(err); process.exit(1); });
+"""
+
+
+def _assert_edits_e2e_results(p1: dict, p2: dict, p3: dict, ed1: str, ed2: str) -> None:
+    assert ed2 != ed1
+    assert p1["editionId"] == ed1
+    assert p1["roSaveErr"]["code"] == "read_only"
+    assert p1["derivedErr"]["code"] == "policy_violation"
+    assert p1["viewErr"]["code"] == "policy_violation"
+
+    assert p1["baseLabeled"] == [[1, "Alice", "Reporter"], [2, "Bob", "Analyst"]]
+    assert p1["baseSummary"] == [[1, "Alice", "Reporter"], [2, "Bob", "Analyst"]]
+    assert p1["s1"] == {"local": True, "inserted": 0, "updated": 1, "deleted": 0}
+    assert p1["s2"] == {"local": True, "inserted": 1, "updated": 0, "deleted": 0}
+    assert p1["s3"] == {"local": True, "inserted": 0, "updated": 0, "deleted": 1}
+
+    assert p1["afterPeople"] == [[1, "Alice Updated", "Reporter"], [3, "Carol", "Editor"]]
+    assert p1["afterLabeled"] == [[1, "Alice Updated", "Reporter"], [2, None, None]]
+    assert p1["afterSummary"] == [[1, "Alice Updated", "Reporter"], [2, None, None]]
+
+    assert p1["doneUnit"][2] and p1["revDoneSig"] == p1["doneUnit"][2]
+    assert p1["revEmptySig"] == ""
+    assert p1["revItemSig"] is None
+
+    exported = p1["exported"]
+    assert exported["format"] == "laceleaf-patch@2" and exported["base_edition"] == ed1
+    assert p1["roundTripMatches"] is True
+
+    base_ref_by_id = {row[0]: row[3] for row in p1["basePeople"]}
+    assert [e["partial"] for e in exported["edits"]] == [False, True]
+    assert exported["edits"][0]["table"] == "people"
+    assert exported["edits"][0]["rows"] == [{"id": 3, "name": "Carol", "role": "Editor"}]
+    assert exported["edits"][0]["delete_keys"] == [2]
+    assert exported["edits"][0]["expected_unit_refs"] == [[3, None], [2, base_ref_by_id[2]]]
+    assert exported["edits"][1]["table"] == "people"
+    assert exported["edits"][1]["rows"] == [{"id": 1, "name": "Alice Updated"}]
+    assert exported["edits"][1]["delete_keys"] == []
+    assert exported["edits"][1]["expected_unit_refs"] == [[1, base_ref_by_id[1]]]
+    assert [r["expected_results_sig"] for r in exported["reviews"]] == [p1["doneUnit"][2], "", None]
+
+    assert p2["editionId"] == ed1
+    assert p2["reloadedPeople"] == [[1, "Alice Updated", "Reporter"], [3, "Carol", "Editor"]]
+    assert p2["reloadedLabeled"] == [[1, "Alice Updated", "Reporter"], [2, None, None]]
+
+    assert p3["editionId"] == ed2
+    assert len(p3["prior"]) == 1 and p3["prior"][0]["editionId"] == ed1
+    assert len(p3["prior"][0]["edits"]) == 2 and len(p3["prior"][0]["reviews"]) == 3
+    assert p3["ed2BasePeople"] == [[1, "Alice", "Reporter"], [2, "Bob", "Analyst"], [4, "Dave", "Desk"]]
+    assert p3["ed2BaseLabeled"] == [[1, "Alice", "Reporter"], [2, "Bob", "Analyst"]]
+    assert p3["ed2EditedLabeled"] == [[1, "Alice Ed2 Draft", "Reporter"], [2, "Bob", "Analyst"]]
+    assert p3["ed2EditedSummary"] == [[1, "Alice Ed2 Draft", "Reporter"], [2, "Bob", "Analyst"]]
+    assert p3["ed2RestoredPeople"] == p3["ed2BasePeople"]
+    assert p3["ed2RestoredLabeled"] == p3["ed2BaseLabeled"]
+    assert p3["ed2RestoredSummary"] == p3["ed2BaseLabeled"]
+
+
+@needs_browser
+def test_published_client_table_edits_views_and_republish_e2e(tmp_path: Path) -> None:
+    if not _cdn_reachable():
+        pytest.skip(f"DuckDB-WASM CDN unreachable: {DUCKDB_CDN}")
+
+    pdf = make_pdf(
+        tmp_path / "memo.pdf",
+        [
+            "Page 1: Flock Safety camera agreement.",
+            "Page 2: Axon Enterprise body camera renewal.",
+            "Page 3: Blank cover sheet with no company mentioned.",
+        ],
+    )
+    site = tmp_path / "site"
+    b = laceleaf.open(tmp_path / "bucket", create=True)
+    b.add_table(
+        "people",
+        [
+            {"id": 1, "name": "Alice", "role": "Reporter"},
+            {"id": 2, "name": "Bob", "role": "Analyst"},
+        ],
+        key="id",
+    )
+    b.add_files("docs", [pdf], root=tmp_path)
+    b.run(find_vendor, over=b.pages("docs"), into="items")
+    b.save_view(
+        "labeled_items",
+        "SELECT i.page, i.vendor, p.name AS person_name, p.role FROM items i LEFT JOIN people p ON p.id = i.page",
+    )
+    b.save_view(
+        "labeled_summary",
+        "SELECT page, person_name, role FROM labeled_items",
+    )
+    ed1 = b.publish((site / "pub").as_uri())["edition"]
+    ed2_box: list[str] = []
+
+    ui.copy_assets(site / "assets")
+    (site / "index.html").write_text(V2_EDITS_E2E_PAGE, encoding="utf-8")
+
+    class Handler(http.server.SimpleHTTPRequestHandler):
+        def log_message(self, *args: object) -> None:
+            pass
+
+        def do_POST(self) -> None:
+            if self.path == "/__republish":
+                b.add_table("people", [{"id": 4, "name": "Dave", "role": "Desk"}], key="id")
+                ed2 = b.publish((site / "pub").as_uri())["edition"]
+                ed2_box.append(ed2)
+                body = json.dumps({"edition": ed2}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_error(404)
+
+    try:
+        with _serve(functools.partial(Handler, directory=str(site))) as origin:  # type: ignore[arg-type]
+            env = {
+                **os.environ,
+                "PLAYWRIGHT": str(PLAYWRIGHT),
+                "CHROME": str(CHROME),
+                "URL": origin + "/index.html",
+            }
+            proc = subprocess.run(
+                [NODE, "-e", V2_EDITS_E2E_RUNNER],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=180,
+                check=False,
+            )
+            assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+            payload = json.loads(proc.stdout.strip().splitlines()[-1])
+    finally:
+        b.close()
+
+    assert payload["errors"] == [], payload["errors"]
+    _assert_edits_e2e_results(payload["phase1"], payload["phase2"], payload["phase3"], ed1, ed2_box[0])
