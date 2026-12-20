@@ -12,10 +12,9 @@ import urllib.request
 from collections.abc import Iterator
 from pathlib import Path
 
+import laceleaf
 import pytest
 from conftest import make_pdf
-
-import laceleaf
 from laceleaf import ui
 
 ASSETS_DIR = Path(__file__).resolve().parents[1] / "src" / "laceleaf" / "ui" / "assets"
@@ -1279,8 +1278,14 @@ window.__runEditsPhase3RepublishAndClear = async () => {
   const ed2BasePeople = await client.query('SELECT id, name, role FROM "people" ORDER BY id');
   const ed2BaseLabeled = await client.query('SELECT page, person_name, role FROM "labeled_items" ORDER BY page');
 
-  // Edit on edition 2, verify re-wired view updates, then clearDrafts() and verify full restoration!
+  // Edit on edition 2, create new tables named "people__rows" and "people__touched" (regression: no backing collision),
+  // verify re-wired views stay intact, then clearDrafts() and verify full restoration!
   await client.save("people", [{ id: 1, name: "Alice Ed2 Draft" }], { partial: true });
+  await client.save("people__rows", [{ id: 9, note: "sidecar-rows" }], { key: "id" });
+  await client.save("people__touched", [{ id: 10, note: "sidecar-touched" }], { key: "id" });
+  const ed2EditedPeopleAfterCollision = await client.query('SELECT id, name, role FROM "people" ORDER BY id');
+  const ed2SidecarRows = await client.query('SELECT id, note FROM "people__rows" ORDER BY id');
+  const ed2SidecarTouched = await client.query('SELECT id, note FROM "people__touched" ORDER BY id');
   const ed2EditedLabeled = await client.query('SELECT page, person_name, role FROM "labeled_items" ORDER BY page');
   const ed2EditedSummary = await client.query('SELECT page, person_name, role FROM "labeled_summary" ORDER BY page');
 
@@ -1294,6 +1299,9 @@ window.__runEditsPhase3RepublishAndClear = async () => {
     prior,
     ed2BasePeople: ed2BasePeople.rows,
     ed2BaseLabeled: ed2BaseLabeled.rows,
+    ed2EditedPeopleAfterCollision: ed2EditedPeopleAfterCollision.rows,
+    ed2SidecarRows: ed2SidecarRows.rows,
+    ed2SidecarTouched: ed2SidecarTouched.rows,
     ed2EditedLabeled: ed2EditedLabeled.rows,
     ed2EditedSummary: ed2EditedSummary.rows,
     ed2RestoredPeople: ed2RestoredPeople.rows,
@@ -1395,12 +1403,18 @@ def _assert_edits_e2e_results(p1: dict, p2: dict, p3: dict, ed1: str, ed2: str) 
     assert p2["editionId"] == ed1
     assert p2["reloadedPeople"] == [[1, "Alice Updated", "Reporter"], [3, "Carol", "Editor"]]
     assert p2["reloadedLabeled"] == [[1, "Alice Updated", "Reporter"], [2, None, None]]
+    _assert_edits_e2e_phase3(p3, ed1, ed2)
 
+
+def _assert_edits_e2e_phase3(p3: dict, ed1: str, ed2: str) -> None:
     assert p3["editionId"] == ed2
     assert len(p3["prior"]) == 1 and p3["prior"][0]["editionId"] == ed1
     assert len(p3["prior"][0]["edits"]) == 2 and len(p3["prior"][0]["reviews"]) == 3
     assert p3["ed2BasePeople"] == [[1, "Alice", "Reporter"], [2, "Bob", "Analyst"], [4, "Dave", "Desk"]]
     assert p3["ed2BaseLabeled"] == [[1, "Alice", "Reporter"], [2, "Bob", "Analyst"]]
+    assert p3["ed2EditedPeopleAfterCollision"] == [[1, "Alice Ed2 Draft", "Reporter"], [2, "Bob", "Analyst"], [4, "Dave", "Desk"]]
+    assert p3["ed2SidecarRows"] == [[9, "sidecar-rows"]]
+    assert p3["ed2SidecarTouched"] == [[10, "sidecar-touched"]]
     assert p3["ed2EditedLabeled"] == [[1, "Alice Ed2 Draft", "Reporter"], [2, "Bob", "Analyst"]]
     assert p3["ed2EditedSummary"] == [[1, "Alice Ed2 Draft", "Reporter"], [2, "Bob", "Analyst"]]
     assert p3["ed2RestoredPeople"] == p3["ed2BasePeople"]

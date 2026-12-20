@@ -975,7 +975,6 @@ async function publishedClient(base, manifest, options, manifestId = null) {
             } else {
               await conn.query(`DROP VIEW IF EXISTS ${sqlRef(table)}`);
             }
-            await conn.query(`DROP TABLE IF EXISTS "_laceleaf_draft".${quoteIdent(table)}`).catch(() => {});
             await conn.query(`DROP TABLE IF EXISTS "_laceleaf_draft".${quoteIdent(`${table}__rows`)}`).catch(() => {});
             await conn.query(`DROP TABLE IF EXISTS "_laceleaf_draft".${quoteIdent(`${table}__touched`)}`).catch(() => {});
             activeDraftTables.delete(table);
@@ -1001,7 +1000,7 @@ async function publishedClient(base, manifest, options, manifestId = null) {
               + `UNION ALL BY NAME SELECT * FROM ${rowsTbl}`,
             );
           } else {
-            const draftTbl = `"_laceleaf_draft".${quoteIdent(table)}`;
+            const draftTbl = `"_laceleaf_draft".${quoteIdent(`${table}__rows`)}`;
             await conn.query(`CREATE OR REPLACE TABLE ${draftTbl} AS SELECT * FROM ${tmpRows}`);
             await conn.query(`CREATE OR REPLACE VIEW ${target} AS SELECT * FROM ${draftTbl}`);
           }
