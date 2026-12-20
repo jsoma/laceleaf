@@ -291,3 +291,12 @@ def test_a_stale_imported_unit_review_checks_previews_against_what_the_reviewer_
     for found, now in (([], "same"), (["Ann", "Bob"], "changed")):
         checked = mine.check_reviews("ex", laceleaf.tool(columns={"name": str})(_names(found)), over="src")
         assert {c["reviewer"]: c["now"] for c in checked} == {"alice": now, "soma": now}
+
+
+def test_dry_run_reports_what_a_real_apply_would_for_a_review_outside_its_sample(tmp_path):
+    mine = _bucket(tmp_path / "mine.bucket")
+    patch = _patch(reviews=[{"layer": "ex", "target": "src:1.0", "verdict": "correct", "sample": "missing"},
+                            {"layer": "ex", "target": _ref(mine, "ann"), "verdict": "correct", "sample": "missing"}])
+    dry = mine.apply_patch(patch, dry_run=True)
+    real = mine.apply_patch(patch)
+    assert dry == real and real["applied"] == 0 and len(real["unmatched"]) == 2

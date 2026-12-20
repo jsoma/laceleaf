@@ -119,6 +119,15 @@ def _status_row(b: Bucket, layer: str, unit: str) -> tuple[str, str, str, str, s
     return tuple(str(v) for v in rows[0]) if rows else None  # type: ignore[return-value]
 
 
+def _check_sample(b: Bucket, names: dict[str, str], layer: str, unit: str, sample: str | None) -> None:
+    if sample is not None and not (
+        SAMPLES in names
+        and b.sql(f"SELECT 1 FROM {q(SAMPLES)} WHERE sample = ? AND layer = ? AND unit = ? LIMIT 1",
+                  params=[sample, layer, unit]).fetchall()
+    ):
+        raise LaceleafError("invalid_argument", f"{unit!r} is not in the review sample {sample!r} of {layer!r}")
+
+
 def review(
     b: Bucket,
     layer: str,
@@ -167,12 +176,7 @@ def review(
             f"{target!r} is neither a row of {layer!r} nor an input unit with a result in {layer}_status "
             "(done and nothing_found units can be reviewed)",
         )
-    if sample is not None and not (
-        SAMPLES in names
-        and b.sql(f"SELECT 1 FROM {q(SAMPLES)} WHERE sample = ? AND layer = ? AND unit = ? LIMIT 1",
-                  params=[sample, layer, unit]).fetchall()
-    ):
-        raise LaceleafError("invalid_argument", f"{unit!r} is not in the review sample {sample!r} of {layer!r}")
+    _check_sample(b, names, layer, str(unit), sample)
     state, results_sig, made_by, fn, run_sig = status
     if seen_results_sig is not None and not item and seen_results_sig != results_sig:
         results_sig, seen = seen_results_sig, None  # judged elsewhere, on results this bucket no longer holds
@@ -668,11 +672,12 @@ def _already(b: Bucket, e: Mapping[str, Any]) -> bool:
 
 def _reviewable(b: Bucket, e: Mapping[str, Any]) -> None:
     """Raise the error `review()` would for an entry, without writing (for `dry_run`)."""
-    _check_layer(b, e["layer"])
-    if b.sql(f"SELECT 1 FROM {q(e['layer'])} WHERE unit_ref = ? LIMIT 1", params=[e["target"]]).fetchall():
-        return
-    if _status_row(b, e["layer"], e["target"]) is None:
+    names = _check_layer(b, e["layer"])
+    item = b.sql(f"SELECT input_unit_ref FROM {q(e['layer'])} WHERE unit_ref = ? LIMIT 1", params=[e["target"]]).fetchall()
+    unit = str(item[0][0]) if item else e["target"]
+    if _status_row(b, e["layer"], unit) is None:
         raise LaceleafError("not_found", f"{e['target']!r} is neither a row of {e['layer']!r} nor an input unit with a result")
+    _check_sample(b, names, e["layer"], unit, e["sample"])
 
 
 def apply_patch(b: Bucket, patch: Mapping[str, Any], *, dry_run: bool = False) -> dict[str, Any]:
