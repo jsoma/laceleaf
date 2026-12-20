@@ -1,4 +1,3 @@
-#![cfg(feature = "query")]
 
 use std::fs::OpenOptions;
 use std::os::fd::AsRawFd;
@@ -263,4 +262,82 @@ fn a_saved_view_cannot_carry_a_second_statement() {
         "sql_def": "SELECT 1 AS x; CREATE TEMP TABLE leaked AS SELECT 2"}));
     let e = QueryEngine::open(&b).unwrap();
     assert!(e.query(&b, "SELECT * FROM sneaky", None).is_err());
+}
+
+/// Every row of `sql`, rendered as text, from a plain DuckDB connection with the edition's tables and views.
+fn edition_rows(dir: &std::path::Path, sql: &str) -> Vec<String> {
+    let m: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap();
+    let db = duckdb::Connection::open_in_memory().unwrap();
+    for (name, t) in m["tables"].as_object().unwrap() {
+        let path = dir.join(t["path"].as_str().unwrap());
+        db.execute_batch(&format!("CREATE VIEW \"{name}\" AS SELECT * FROM read_parquet('{}')", path.display()))
+            .unwrap();
+    }
+    for (name, def) in m["views"].as_object().unwrap() {
+        db.execute_batch(&format!("CREATE VIEW \"{name}\" AS {}", def.as_str().unwrap())).unwrap();
+    }
+    text_rows(&db, sql)
+}
+
+fn text_rows(db: &duckdb::Connection, sql: &str) -> Vec<String> {
+    let mut stmt = db.prepare(&format!("SELECT CAST(COLUMNS(*) AS VARCHAR) FROM ({sql})")).unwrap();
+    let n = stmt.column_count();
+    let mut out = Vec::new();
+    let mut q = stmt.query([]).unwrap();
+    while let Some(r) = q.next().unwrap() {
+        out.push((0..n).map(|i| r.get::<_, Option<String>>(i).unwrap().unwrap_or("∅".into())).collect::<Vec<_>>().join("|"));
+    }
+    out
+}
+
+fn live_rows(e: &QueryEngine, b: &Bucket, sql: &str) -> Vec<String> {
+    let dir = tempfile::tempdir().unwrap();
+    let db = duckdb::Connection::open_in_memory().unwrap();
+    let p = dir.path().join("live.parquet");
+    let batches = rows(e, b, sql);
+    let schema = batches.first().map(|b| b.schema()).unwrap_or_else(|| e.query(b, sql, None).unwrap().schema());
+    let mut w = parquet::arrow::ArrowWriter::try_new(std::fs::File::create(&p).unwrap(), schema, None).unwrap();
+    for batch in &batches {
+        w.write(batch).unwrap();
+    }
+    w.close().unwrap();
+    text_rows(&db, &format!("SELECT * FROM read_parquet('{}')", p.display()))
+}
+
+#[test]
+fn a_published_edition_matches_live_sql() {
+    let (d, b) = tape();
+    call(&b, json!({"op": "write_override", "overwrite": true, "overrides": [
+        {"target_relation": "items", "subject_key": ["doc1", "f2"], "field": "person", "value": "a"},
+        {"target_relation": "items", "subject_key": ["doc9", "f9"], "field": "page", "value": 9}]}));
+    call(&b, json!({"op": "write_citations", "citations": [{"unit_ref": "doc1:1.0", "kind": "page",
+        "version": 1, "payload": {"page": 2}, "quote": "hand"}]}));
+    let out = d.path().join("edition");
+    call(&b, json!({"op": "publish_edition", "out_dir": out.to_string_lossy(), "include_blobs": false}));
+    let e = QueryEngine::open(&b).unwrap();
+    for sql in [
+        "SELECT * FROM items ORDER BY ALL",
+        "SELECT * FROM people ORDER BY ALL",
+        "SELECT * FROM labeled_items ORDER BY ALL",
+        "SELECT * FROM labeled_summary ORDER BY ALL",
+        "SELECT * FROM citations ORDER BY ALL",
+        "SELECT * FROM unmatched_overrides ORDER BY ALL",
+    ] {
+        let live = live_rows(&e, &b, sql);
+        assert!(!live.is_empty(), "{sql}");
+        assert_eq!(edition_rows(&out, sql), live, "{sql}");
+    }
+}
+
+#[test]
+fn publishing_refuses_saved_views_an_edition_cannot_run() {
+    for def in ["SELECT count(*) AS n FROM files", "SELECT citation_ref FROM _citations_bulk"] {
+        let (d, b) = tape();
+        call(&b, json!({"op": "define_relation", "name": "leaky", "kind": "view", "sql_def": def}));
+        let out = d.path().join("edition");
+        let err = b.call(&json!({"op": "publish_edition", "out_dir": out.to_string_lossy()}).to_string(), None);
+        let msg = err.expect_err(def).to_string();
+        assert!(msg.contains("leaky") || msg.contains("_citations_bulk"), "{def}: {msg}");
+        assert!(!out.join("manifest.json").exists(), "{def}");
+    }
 }

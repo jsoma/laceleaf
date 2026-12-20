@@ -9,7 +9,6 @@ pub mod mutable;
 pub mod ops;
 pub mod patch;
 pub mod publish;
-#[cfg(feature = "query")]
 pub mod query;
 pub mod schema;
 pub mod snapshot;
@@ -125,6 +124,19 @@ impl Bucket {
         Ok((guard, snap))
     }
 
+    /// `open_snapshot`, reading only the row-level tables `select` asks for.
+    pub fn open_snapshot_for(
+        &self,
+        select: impl FnOnce(&[snapshot::RelationMeta], &[String]) -> snapshot::Want,
+    ) -> CoreResult<(SharedGcGuard, CatalogSnapshot)> {
+        let guard = self.gc_lock.acquire_shared()?;
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let snap = snapshot::read_snapshot_for(&tx, &self.dir, select)?;
+        drop(tx);
+        Ok((guard, snap))
+    }
+
     /// Unified JSON op entrypoint matching `ll_call`.
     pub fn call(&self, op_json: &str, in_bytes: Option<&[u8]>) -> CoreResult<Value> {
         ops::dispatch(self, op_json, in_bytes)
@@ -216,8 +228,7 @@ impl Bucket {
     }
 
     pub fn publish_edition(&self, req: &PublishEditionRequest) -> CoreResult<PublishEditionResult> {
-        let mut conn = self.lock_conn()?;
-        publish::publish_edition(&mut conn, &self.dir, &self.gc_lock, req)
+        publish::publish_edition(self, req)
     }
 
     pub fn gc(&self) -> CoreResult<GcResult> {

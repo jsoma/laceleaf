@@ -4,7 +4,7 @@ Run from the repository root with pytest, PyArrow and DuckDB installed. The file
 `proving.py` so the Python-only suite can still run without compiled Rust artifacts.
 
 ```sh
-cargo build --release --features query -p laceleaf-core --example proving
+cargo build --release -p laceleaf-core --example proving
 cargo build --release -p laceleaf-ffi
 export LACELEAF_PROBE="$PWD/target/release/examples/proving"
 export LACELEAF_LIB="$PWD/target/release/liblaceleaf_core.so"

@@ -1,7 +1,10 @@
 //! Read-only SQL over one bucket revision. The catalog is snapshotted under `LOCK_SH`, exposed to DuckDB,
 //! and streamed as Arrow batches; the returned reader keeps `LOCK_SH` until it is dropped.
 
+mod export;
 pub mod views;
+
+pub use export::{Export, ExportedTable};
 
 use std::sync::mpsc::{sync_channel, Receiver};
 use std::sync::Mutex;
@@ -76,22 +79,29 @@ impl QueryEngine {
         Ok(Self { db: Mutex::new(db) })
     }
 
+    /// A fresh connection to the sandboxed engine; each carries its own temp views.
+    fn connection(&self) -> CoreResult<duckdb::Connection> {
+        self.db
+            .lock()
+            .map_err(|_| CoreError::Internal("query engine mutex poisoned".into()))?
+            .try_clone()
+            .map_err(duck)
+    }
+
     /// Run one read-only query. The reader yields the schema even for zero rows and holds `LOCK_SH` until dropped.
     pub fn query(&self, bucket: &Bucket, sql: &str, params_json: Option<&str>) -> CoreResult<QueryReader> {
         let values = parse_params(params_json)?;
         let wrapped = wrap_select(sql)?;
-        let (guard, snap) = bucket.open_snapshot()?;
-        let conn = self
-            .db
-            .lock()
-            .map_err(|_| CoreError::Internal("query engine mutex poisoned".into()))?
-            .try_clone()
-            .map_err(duck)?;
-        let user_sql = sql.to_string();
+        let mut needed = Default::default();
+        let (guard, snap) = bucket.open_snapshot_for(|rels, targets| {
+            needed = views::reachable(sql, rels, targets);
+            views::want(&needed, rels, targets)
+        })?;
+        let conn = self.connection()?;
         let (tx, rx) = sync_channel::<Message>(CHANNEL_DEPTH);
         let handle = std::thread::spawn(move || {
             let run = || -> CoreResult<()> {
-                views::install(&conn, &snap, &user_sql)?;
+                views::install(&conn, &snap, &needed)?;
                 let mut stmt = conn.prepare(&wrapped).map_err(duck)?;
                 let stream = stmt.stream_arrow(duckdb::params_from_iter(values.iter())).map_err(duck)?;
                 if tx.send(Message::Schema(stream.get_schema())).is_err() {
