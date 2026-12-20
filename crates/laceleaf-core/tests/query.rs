@@ -1,0 +1,214 @@
+#![cfg(feature = "query")]
+
+use std::fs::OpenOptions;
+use std::os::fd::AsRawFd;
+
+use arrow::array::{Array, Int64Array, StringArray};
+use arrow::record_batch::RecordBatch;
+use laceleaf_core::query::QueryEngine;
+use laceleaf_core::Bucket;
+use serde_json::{json, Value};
+
+fn call(b: &Bucket, op: Value) -> Value {
+    b.call(&op.to_string(), None).unwrap_or_else(|e| panic!("{op}: {e}"))
+}
+
+fn rows(engine: &QueryEngine, b: &Bucket, sql: &str) -> Vec<RecordBatch> {
+    engine.query(b, sql, None).unwrap().map(|r| r.unwrap()).collect()
+}
+
+fn strings(batches: &[RecordBatch], col: &str) -> Vec<Option<String>> {
+    let mut out = Vec::new();
+    for b in batches {
+        let a = b.column_by_name(col).unwrap().as_any().downcast_ref::<StringArray>().unwrap();
+        out.extend((0..a.len()).map(|i| (!a.is_null(i)).then(|| a.value(i).to_string())));
+    }
+    out
+}
+
+fn ints(batches: &[RecordBatch], col: &str) -> Vec<i64> {
+    let mut out = Vec::new();
+    for b in batches {
+        let a = b.column_by_name(col).unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
+        out.extend((0..a.len()).map(|i| a.value(i)));
+    }
+    out
+}
+
+fn some(v: &[&str]) -> Vec<Option<String>> {
+    v.iter().map(|s| Some(s.to_string())).collect()
+}
+
+/// Two pages of items (Alice on doc1/f1 and doc2/f1, Bob on doc1/f2), a people table, and two dependent views.
+fn tape() -> (tempfile::TempDir, Bucket) {
+    let dir = tempfile::tempdir().unwrap();
+    let b = Bucket::open(dir.path()).unwrap();
+    call(&b, json!({"op": "define_relation", "name": "items", "kind": "bulk", "key_cols": ["source_id", "item_key"],
+        "schema": [{"name": "source_id", "type": "VARCHAR"}, {"name": "item_key", "type": "VARCHAR"},
+                   {"name": "person", "type": "VARCHAR"}, {"name": "page", "type": "BIGINT"}]}));
+    call(&b, json!({"op": "define_relation", "name": "people", "kind": "mutable", "key_cols": ["person"],
+        "schema": [{"name": "person", "type": "VARCHAR"}, {"name": "name", "type": "VARCHAR"}]}));
+    call(&b, json!({"op": "define_relation", "name": "labeled_items", "kind": "view",
+        "sql_def": "SELECT i.source_id, i.item_key, i.page, p.name FROM items i LEFT JOIN people p USING (person)"}));
+    call(&b, json!({"op": "define_relation", "name": "labeled_summary", "kind": "view",
+        "sql_def": "SELECT name, count(*) AS n FROM labeled_items GROUP BY name"}));
+    call(&b, json!({"op": "commit_bulk_parquet", "relation": "items", "replaced_unit_ids": ["u1", "u2"], "rows": [
+        {"source_id": "doc1", "item_key": "f1", "person": "a", "page": 1, "_ll_unit_id": "u1"},
+        {"source_id": "doc1", "item_key": "f2", "person": "b", "page": 1, "_ll_unit_id": "u1"},
+        {"source_id": "doc2", "item_key": "f1", "person": "a", "page": 2, "_ll_unit_id": "u2"}]}));
+    call(&b, json!({"op": "write_mutable", "relation": "people", "overwrite": true,
+        "rows": [{"person": "a", "name": "Alice"}, {"person": "b", "name": "Bob"}]}));
+    (dir, b)
+}
+
+#[test]
+fn dependent_views_see_a_mutable_rename() {
+    let (_d, b) = tape();
+    let e = QueryEngine::open(&b).unwrap();
+    let q = "SELECT name, n FROM labeled_summary ORDER BY name";
+    let before = rows(&e, &b, q);
+    assert_eq!(strings(&before, "name"), some(&["Alice", "Bob"]));
+    assert_eq!(ints(&before, "n"), vec![2, 1]);
+    call(&b, json!({"op": "write_mutable", "relation": "people", "overwrite": true,
+        "rows": [{"person": "a", "name": "Alicia"}]}));
+    let after = rows(&e, &b, q);
+    assert_eq!(strings(&after, "name"), some(&["Alicia", "Bob"]));
+    let refs = rows(&e, &b, "SELECT unit_ref FROM people ORDER BY person");
+    assert!(strings(&refs, "unit_ref").iter().all(|r| r.is_some()));
+}
+
+#[test]
+fn a_rerun_hides_the_units_old_rows_and_a_zero_row_rerun_hides_all_of_them() {
+    let (_d, b) = tape();
+    let e = QueryEngine::open(&b).unwrap();
+    call(&b, json!({"op": "commit_bulk_parquet", "relation": "items", "replaced_unit_ids": ["u1"], "rows": [
+        {"source_id": "doc1", "item_key": "f1", "person": "b", "page": 1, "_ll_unit_id": "u1"}]}));
+    let r = rows(&e, &b, "SELECT source_id, person FROM items ORDER BY source_id, item_key");
+    assert_eq!(strings(&r, "source_id"), some(&["doc1", "doc2"]));
+    assert_eq!(strings(&r, "person"), some(&["b", "a"]));
+    call(&b, json!({"op": "commit_bulk_parquet", "relation": "items", "replaced_unit_ids": ["u2"], "rows": []}));
+    let r = rows(&e, &b, "SELECT source_id FROM items");
+    assert_eq!(strings(&r, "source_id"), some(&["doc1"]));
+}
+
+#[test]
+fn overrides_follow_the_subject_and_unmatched_ones_stay_visible() {
+    let (_d, b) = tape();
+    let e = QueryEngine::open(&b).unwrap();
+    call(&b, json!({"op": "write_override", "overwrite": true, "overrides": [
+        {"target_relation": "items", "subject_key": ["doc1", "f1"], "field": "person", "value": "b"},
+        {"target_relation": "items", "subject_key": ["doc1", "f1"], "field": "page", "value": 7}]}));
+    let r = rows(&e, &b, "SELECT person, page FROM items WHERE source_id = 'doc1' ORDER BY item_key");
+    assert_eq!(strings(&r, "person"), some(&["b", "b"]));
+    assert_eq!(ints(&r, "page"), vec![7, 1]);
+    let s = rows(&e, &b, "SELECT name, n FROM labeled_summary ORDER BY name");
+    assert_eq!(strings(&s, "name"), some(&["Alice", "Bob"]));
+    assert_eq!(ints(&s, "n"), vec![1, 2]);
+
+    // The person moves: a rerun swaps the subjects. The correction stays with ["doc1","f1"].
+    call(&b, json!({"op": "commit_bulk_parquet", "relation": "items", "replaced_unit_ids": ["u1"], "rows": [
+        {"source_id": "doc1", "item_key": "f2", "person": "a", "page": 1, "_ll_unit_id": "u1"},
+        {"source_id": "doc1", "item_key": "f1", "person": "a", "page": 1, "_ll_unit_id": "u1"}]}));
+    let r = rows(&e, &b, "SELECT item_key, person FROM items WHERE source_id = 'doc1' ORDER BY item_key");
+    assert_eq!(strings(&r, "person"), some(&["b", "a"]));
+
+    // The subject disappears: the correction is not applied to anything and shows as unmatched.
+    call(&b, json!({"op": "commit_bulk_parquet", "relation": "items", "replaced_unit_ids": ["u1"], "rows": [
+        {"source_id": "doc1", "item_key": "f2", "person": "a", "page": 1, "_ll_unit_id": "u1"}]}));
+    let r = rows(&e, &b, "SELECT person FROM items WHERE source_id = 'doc1'");
+    assert_eq!(strings(&r, "person"), some(&["a"]));
+    let un = rows(&e, &b, "SELECT field FROM unmatched_overrides ORDER BY field");
+    assert_eq!(strings(&un, "field"), some(&["page", "person"]));
+}
+
+#[test]
+fn citations_union_bulk_and_hand_made_and_rerun_hides_only_that_producers() {
+    let (_d, b) = tape();
+    let e = QueryEngine::open(&b).unwrap();
+    let cite = |unit: &str, quote: &str| json!({"unit_id": unit, "unit_ref": "doc1:1.0", "kind": "WholeUnit",
+        "version": 1, "payload": {}, "quote": quote});
+    call(&b, json!({"op": "define_relation", "name": "extract", "kind": "bulk", "key_cols": ["k"],
+        "schema": [{"name": "k", "type": "VARCHAR"}]}));
+    call(&b, json!({"op": "commit_bulk_parquet", "relation": "items", "replaced_unit_ids": ["u1"],
+        "rows": [{"source_id": "doc1", "item_key": "f1", "person": "a", "page": 1, "_ll_unit_id": "u1"}],
+        "citations": [cite("u1", "from ocr")]}));
+    call(&b, json!({"op": "commit_bulk_parquet", "relation": "extract", "replaced_unit_ids": ["u1"],
+        "rows": [{"k": "x", "_ll_unit_id": "u1"}], "citations": [cite("u1", "from extract")]}));
+    call(&b, json!({"op": "write_citations", "citations": [{"unit_ref": "doc1:1.0", "kind": "raster_region",
+        "version": 2, "payload": {"polygon": [[0, 0], [1, 1]], "bands": [3, 2, 1]}, "quote": "hand"}]}));
+    let r = rows(&e, &b, "SELECT quote FROM citations ORDER BY quote");
+    assert_eq!(strings(&r, "quote"), some(&["from extract", "from ocr", "hand"]));
+    let raster = rows(&e, &b, "SELECT payload_json FROM citations WHERE kind = 'raster_region'");
+    let payload: Value = serde_json::from_str(strings(&raster, "payload_json")[0].as_deref().unwrap()).unwrap();
+    assert_eq!(payload["bands"], json!([3, 2, 1]));
+
+    call(&b, json!({"op": "commit_bulk_parquet", "relation": "items", "replaced_unit_ids": ["u1"], "rows": []}));
+    let r = rows(&e, &b, "SELECT quote FROM citations ORDER BY quote");
+    assert_eq!(strings(&r, "quote"), some(&["from extract", "hand"]));
+}
+
+#[test]
+fn empty_results_carry_the_schema_and_params_bind() {
+    let (_d, b) = tape();
+    let e = QueryEngine::open(&b).unwrap();
+    let reader = e.query(&b, "SELECT source_id, page FROM items WHERE page > ?", Some("[100]")).unwrap();
+    let schema = reader.schema();
+    assert_eq!(schema.field(0).name(), "source_id");
+    assert_eq!(schema.field(1).name(), "page");
+    assert_eq!(reader.map(|b| b.unwrap().num_rows()).sum::<usize>(), 0);
+}
+
+#[test]
+fn writes_outside_files_and_second_statements_are_refused() {
+    let (_d, b) = tape();
+    let e = QueryEngine::open(&b).unwrap();
+    for sql in [
+        "SELECT 1; DROP TABLE people",
+        "COPY (SELECT 1) TO '/tmp/ll-escape.csv'",
+        "SELECT * FROM read_csv('/etc/passwd')",
+        "ATTACH '/tmp/ll-x.db'",
+        "SET enable_external_access = true",
+    ] {
+        let err = e.query(&b, sql, None).err().unwrap_or_else(|| panic!("{sql} should be refused"));
+        assert_eq!(err.code(), "query_error", "{sql}");
+    }
+}
+
+#[test]
+fn a_one_row_reader_keeps_the_shared_lock_until_dropped() {
+    let (d, b) = tape();
+    let e = QueryEngine::open(&b).unwrap();
+    let lock_path = d.path().join("pins").join("gc.lock");
+    let exclusive_free = || {
+        let f = OpenOptions::new().read(true).write(true).open(&lock_path).unwrap();
+        unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+    };
+    let mut reader = e.query(&b, "SELECT source_id FROM items LIMIT 1", None).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(!exclusive_free(), "GC must stay busy while a one-row stream is open");
+    assert!(reader.next_batch().is_some());
+    assert!(!exclusive_free(), "draining is not closing");
+    drop(reader);
+    assert!(exclusive_free(), "dropping the reader releases LOCK_SH");
+}
+
+#[test]
+fn an_open_stream_reads_its_own_revision_after_gc_is_refused() {
+    let (_d, b) = tape();
+    let e = QueryEngine::open(&b).unwrap();
+    let mut reader = e.query(&b, "SELECT source_id FROM items ORDER BY source_id", None).unwrap();
+    call(&b, json!({"op": "commit_bulk_parquet", "relation": "items", "replace_all": true,
+        "rows": [{"source_id": "doc7", "item_key": "f1", "person": "a", "page": 1, "_ll_unit_id": "u7"}]}));
+    let gc = call(&b, json!({"op": "gc"}));
+    assert_eq!(gc["skipped_busy"], json!(true), "{gc}");
+    let mut seen = Vec::new();
+    while let Some(batch) = reader.next_batch() {
+        seen.extend(strings(&[batch.unwrap()], "source_id"));
+    }
+    assert_eq!(seen, some(&["doc1", "doc1", "doc2"]));
+    drop(reader);
+    let gc = call(&b, json!({"op": "gc"}));
+    assert_eq!(gc["skipped_busy"], json!(false), "{gc}");
+    let r = rows(&e, &b, "SELECT source_id FROM items");
+    assert_eq!(strings(&r, "source_id"), some(&["doc7"]));
+}

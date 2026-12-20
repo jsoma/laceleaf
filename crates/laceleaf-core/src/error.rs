@@ -37,6 +37,9 @@ pub enum CoreError {
     #[error("parquet: {0}")]
     Parquet(#[from] parquet::errors::ParquetError),
 
+    #[error("query_error: {0}")]
+    Query(String),
+
     #[error("internal: {0}")]
     Internal(String),
 }
@@ -55,6 +58,7 @@ impl CoreError {
             Self::Json(_) => "json",
             Self::Arrow(_) => "arrow",
             Self::Parquet(_) => "parquet",
+            Self::Query(_) => "query_error",
             Self::Internal(_) => "internal",
         }
     }

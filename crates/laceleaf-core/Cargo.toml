@@ -13,7 +13,7 @@ query = ["dep:duckdb"]
 arrow = { version = "60", default-features = false, features = ["ipc", "ffi", "prettyprint"] }
 blake2 = "0.10"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-duckdb = { version = "1.20001.0", default-features = false, features = ["bundled", "parquet", "vtab-arrow"], optional = true }
+duckdb = { version = "1.20001.0", default-features = false, features = ["bundled", "parquet", "json"], optional = true }
 hex = "0.4"
 libc = "0.2"
 parquet = { version = "60.2", default-features = false, features = ["arrow", "zstd", "snap"] }

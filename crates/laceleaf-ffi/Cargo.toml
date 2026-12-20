@@ -1,0 +1,16 @@
+[package]
+name = "laceleaf-ffi"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "C interface to laceleaf-core: 8 ll_* symbols over JSON calls and Arrow IPC query streams"
+publish = false
+
+[lib]
+name = "laceleaf_core"
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+arrow = { version = "60", default-features = false, features = ["ipc"] }
+lcore = { package = "laceleaf-core", path = "../laceleaf-core", features = ["query"] }
+serde_json = "1"

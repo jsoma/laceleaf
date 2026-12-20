@@ -9,6 +9,8 @@ pub mod mutable;
 pub mod ops;
 pub mod patch;
 pub mod publish;
+#[cfg(feature = "query")]
+pub mod query;
 pub mod schema;
 pub mod snapshot;
 

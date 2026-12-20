@@ -1,0 +1,478 @@
+//! Expose one `CatalogSnapshot` to DuckDB as temp tables and views on a single connection.
+
+use std::collections::BTreeSet;
+
+use duckdb::{appender_params_from_iter, Connection};
+
+use crate::error::{CoreError, CoreResult};
+use crate::schema::RelationKind;
+use crate::snapshot::{CatalogSnapshot, RelationMeta};
+
+pub const CITATIONS: &str = "citations";
+pub const CITATIONS_BULK: &str = "_citations_bulk";
+pub const UNMATCHED_OVERRIDES: &str = "unmatched_overrides";
+const SYSTEM_TABLES: [&str; 2] = ["reviews", "files"];
+
+pub fn ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+fn lit(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+fn duck(e: duckdb::Error) -> CoreError {
+    CoreError::Query(e.to_string())
+}
+
+/// DuckDB type for a `schema_json` column type, derived from the core's own parser so both sides agree.
+pub fn duck_type(ty: &str) -> String {
+    use arrow::datatypes::DataType;
+    match crate::schema::col_type_to_arrow(ty) {
+        Ok(DataType::Utf8) => "VARCHAR".into(),
+        Ok(DataType::Int64) => "BIGINT".into(),
+        Ok(DataType::Float64) => "DOUBLE".into(),
+        Ok(DataType::Boolean) => "BOOLEAN".into(),
+        Ok(DataType::List(f)) if f.data_type() == &DataType::Utf8 => "VARCHAR[]".into(),
+        Ok(DataType::List(f)) if f.data_type() == &DataType::Float64 => "DOUBLE[]".into(),
+        _ => "VARCHAR".into(),
+    }
+}
+
+/// Typed value at JSON pointer `pointer` (empty for the whole document) inside the JSON text `expr`.
+fn json_typed(expr: &str, pointer: &str, ty: &str) -> String {
+    let duck = duck_type(ty);
+    let pointer = if pointer.is_empty() { "$" } else { pointer };
+    match duck.as_str() {
+        "VARCHAR" => format!("json_extract_string({expr}, {})", lit(pointer)),
+        "JSON" => format!("json_extract({expr}, {})", lit(pointer)),
+        _ => format!("CAST(json_extract({expr}, {}) AS {duck})", lit(pointer)),
+    }
+}
+
+fn pointer_key(key: &str) -> String {
+    format!("/{}", key.replace('~', "~0").replace('/', "~1"))
+}
+
+/// Identifier-like tokens in `sql`, lowercased, with quoted identifiers unquoted. Over-inclusion only costs time.
+pub fn tokens(sql: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let chars: Vec<char> = sql.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '"' {
+            let mut s = String::new();
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '"' {
+                    if chars.get(i + 1) == Some(&'"') {
+                        s.push('"');
+                        i += 2;
+                        continue;
+                    }
+                    break;
+                }
+                s.push(chars[i]);
+                i += 1;
+            }
+            out.insert(s.to_lowercase());
+            i += 1;
+        } else if c.is_alphabetic() || c == '_' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '$') {
+                i += 1;
+            }
+            out.insert(chars[start..i].iter().collect::<String>().to_lowercase());
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Lowercased names `sql` can reach, directly or through saved views, `citations` and `unmatched_overrides`.
+pub fn reachable(sql: &str, snap: &CatalogSnapshot) -> BTreeSet<String> {
+    let find = |name: &str| snap.relations.iter().find(|r| r.name.to_lowercase() == name);
+    let mut seen = BTreeSet::new();
+    let mut pending: Vec<String> = tokens(sql).into_iter().collect();
+    while let Some(tok) = pending.pop() {
+        if !seen.insert(tok.clone()) {
+            continue;
+        }
+        if let Some(def) = find(&tok).and_then(|r| r.sql_def.as_deref()) {
+            pending.extend(tokens(def));
+        }
+        if tok == CITATIONS {
+            pending.push(CITATIONS_BULK.to_string());
+        }
+        if tok == UNMATCHED_OVERRIDES {
+            pending.extend(snap.overrides.iter().map(|o| o.target_relation.to_lowercase()));
+        }
+    }
+    seen
+}
+
+fn load(conn: &Connection, name: &str, columns: &[&str], rows: Vec<Vec<Option<String>>>) -> CoreResult<()> {
+    let cols: Vec<String> = columns.iter().map(|c| format!("{} VARCHAR", ident(c))).collect();
+    conn.execute_batch(&format!("CREATE TEMP TABLE {} ({})", ident(name), cols.join(", "))).map_err(duck)?;
+    let mut app = conn.appender(name).map_err(duck)?;
+    for row in &rows {
+        app.append_row(appender_params_from_iter(row.iter())).map_err(duck)?;
+    }
+    app.flush().map_err(duck)?;
+    Ok(())
+}
+
+fn s(v: &str) -> Option<String> {
+    Some(v.to_string())
+}
+
+fn empty_select(rel: &RelationMeta, extra: &[(&str, &str)]) -> String {
+    let mut cols: Vec<String> = rel
+        .schema
+        .iter()
+        .map(|c| format!("CAST(NULL AS {}) AS {}", duck_type(&c.col_type), ident(&c.name)))
+        .collect();
+    cols.extend(extra.iter().map(|(n, t)| format!("CAST(NULL AS {t}) AS {}", ident(n))));
+    format!("SELECT {} WHERE false", cols.join(", "))
+}
+
+fn key_match(rel: &RelationMeta, left: &str, right: &str) -> String {
+    if rel.key_cols.is_empty() {
+        return "false".into();
+    }
+    rel.key_cols
+        .iter()
+        .map(|k| format!("{left}.{0} IS NOT DISTINCT FROM {right}.{0}", ident(k)))
+        .collect::<Vec<_>>()
+        .join(" AND ")
+}
+
+fn has_col(rel: &RelationMeta, name: &str) -> bool {
+    rel.schema.iter().any(|c| c.name == name)
+}
+
+fn create_bulk(conn: &Connection, snap: &CatalogSnapshot, rel: &RelationMeta) -> CoreResult<()> {
+    let paths: Vec<String> = snap
+        .bulk_parts
+        .iter()
+        .filter(|p| p.relation == rel.name)
+        .map(|p| lit(&p.abs_path.to_string_lossy()))
+        .collect();
+    let raw = format!("__ll_raw_{}", rel.name);
+    let raw_sql = if paths.is_empty() {
+        empty_select(rel, &[("_ll_part_id", "VARCHAR"), ("_ll_unit_id", "VARCHAR")])
+    } else {
+        format!("SELECT * FROM read_parquet([{}], union_by_name = true)", paths.join(", "))
+    };
+    conn.execute_batch(&format!("CREATE TEMP VIEW {} AS {raw_sql}", ident(&raw))).map_err(duck)?;
+
+    let mut cols: Vec<String> = rel.schema.iter().map(|c| format!("r.{}", ident(&c.name))).collect();
+    if !has_col(rel, "_ll_unit_id") {
+        cols.push("r._ll_unit_id".into());
+    }
+    let active = format!("__ll_active_{}", rel.name);
+    let name = lit(&rel.name);
+    conn.execute_batch(&format!(
+        "CREATE TEMP VIEW {} AS SELECT {} FROM {} r \
+         JOIN __ll_parts p ON p.relation = {name} AND p.part_id = r._ll_part_id \
+         LEFT JOIN __ll_tombstones t ON t.relation = {name} AND t.unit_id = r._ll_unit_id \
+         WHERE t.min_rev IS NULL OR CAST(p.added_rev AS BIGINT) >= CAST(t.min_rev AS BIGINT)",
+        ident(&active),
+        cols.join(", "),
+        ident(&raw)
+    ))
+    .map_err(duck)?;
+
+    let ov = format!("__ll_ov_{}", rel.name);
+    let key_exprs: Vec<String> = rel
+        .key_cols
+        .iter()
+        .enumerate()
+        .map(|(i, k)| {
+            let ty = rel.schema.iter().find(|c| &c.name == k).map(|c| c.col_type.as_str()).unwrap_or("VARCHAR");
+            format!("{} AS {}", json_typed("subject_key_json", &format!("/{i}"), ty), ident(k))
+        })
+        .collect();
+    let key_select = if key_exprs.is_empty() { String::new() } else { format!("{}, ", key_exprs.join(", ")) };
+    conn.execute_batch(&format!(
+        "CREATE TEMP VIEW {} AS SELECT {key_select}target_relation, subject_key_json, field, value_json, unit_ref, \
+         reviewer, updated_rev, updated_at FROM __ll_overrides WHERE target_relation = {name}",
+        ident(&ov)
+    ))
+    .map_err(duck)?;
+
+    let fields: BTreeSet<&str> = snap
+        .overrides
+        .iter()
+        .filter(|o| o.target_relation == rel.name && !rel.key_cols.contains(&o.field))
+        .map(|o| o.field.as_str())
+        .collect();
+    let mut select = Vec::new();
+    let mut joins = Vec::new();
+    for (i, c) in rel.schema.iter().enumerate() {
+        if fields.contains(c.name.as_str()) {
+            let alias = format!("o{i}");
+            select.push(format!(
+                "CASE WHEN {alias}.field IS NOT NULL THEN {} ELSE a.{1} END AS {1}",
+                json_typed(&format!("{alias}.value_json"), "", &c.col_type),
+                ident(&c.name)
+            ));
+            joins.push(format!(
+                "LEFT JOIN (SELECT * FROM {} WHERE field = {}) {alias} ON {}",
+                ident(&ov),
+                lit(&c.name),
+                key_match(rel, "a", &alias)
+            ));
+        } else {
+            select.push(format!("a.{}", ident(&c.name)));
+        }
+    }
+    if !has_col(rel, "_ll_unit_id") {
+        select.push("a._ll_unit_id".into());
+    }
+    conn.execute_batch(&format!(
+        "CREATE TEMP VIEW {} AS SELECT {} FROM {} a {}",
+        ident(&rel.name),
+        select.join(", "),
+        ident(&active),
+        joins.join(" ")
+    ))
+    .map_err(duck)?;
+    Ok(())
+}
+
+fn create_mutable(conn: &Connection, rel: &RelationMeta) -> CoreResult<()> {
+    let mut cols: Vec<String> = rel
+        .schema
+        .iter()
+        .map(|c| format!("{} AS {}", json_typed("row_json", &pointer_key(&c.name), &c.col_type), ident(&c.name)))
+        .collect();
+    if !has_col(rel, "unit_ref") {
+        cols.push("unit_ref".into());
+    }
+    conn.execute_batch(&format!(
+        "CREATE TEMP VIEW {} AS SELECT {} FROM __ll_mutable_rows WHERE relation = {}",
+        ident(&rel.name),
+        cols.join(", "),
+        lit(&rel.name)
+    ))
+    .map_err(duck)?;
+    Ok(())
+}
+
+fn create_unmatched(conn: &Connection, snap: &CatalogSnapshot, rels: &[&RelationMeta]) -> CoreResult<()> {
+    let cols = "o.target_relation, o.subject_key_json, o.field, o.value_json, o.unit_ref, o.reviewer, \
+                CAST(o.updated_rev AS BIGINT) AS updated_rev, o.updated_at";
+    let mut parts = Vec::new();
+    for rel in rels.iter().filter(|r| r.kind == RelationKind::Bulk) {
+        if !snap.overrides.iter().any(|o| o.target_relation == rel.name) {
+            continue;
+        }
+        parts.push(format!(
+            "SELECT {cols} FROM {} o WHERE NOT EXISTS (SELECT 1 FROM {} a WHERE {})",
+            ident(&format!("__ll_ov_{}", rel.name)),
+            ident(&format!("__ll_active_{}", rel.name)),
+            key_match(rel, "a", "o")
+        ));
+    }
+    let known: BTreeSet<&str> =
+        rels.iter().filter(|r| r.kind == RelationKind::Bulk).map(|r| r.name.as_str()).collect();
+    let orphans: Vec<String> = snap
+        .overrides
+        .iter()
+        .map(|o| o.target_relation.as_str())
+        .filter(|t| !known.contains(t))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(lit)
+        .collect();
+    if !orphans.is_empty() {
+        parts.push(format!("SELECT {cols} FROM __ll_overrides o WHERE o.target_relation IN ({})", orphans.join(", ")));
+    }
+    if parts.is_empty() {
+        parts.push(format!("SELECT {cols} FROM __ll_overrides o WHERE false"));
+    }
+    conn.execute_batch(&format!("CREATE TEMP VIEW {} AS {}", ident(UNMATCHED_OVERRIDES), parts.join(" UNION ALL ")))
+        .map_err(duck)?;
+    Ok(())
+}
+
+fn create_citations(conn: &Connection, has_bulk: bool) -> CoreResult<()> {
+    let cols = "citation_ref, unit_ref, kind, CAST(version AS BIGINT) AS version, payload_json, quote, label";
+    let mut sql = format!("SELECT {cols} FROM __ll_mutable_citations");
+    if has_bulk {
+        sql.push_str(&format!(
+            " UNION ALL SELECT {cols} FROM {} b WHERE NOT EXISTS \
+             (SELECT 1 FROM __ll_mutable_citations m WHERE m.citation_ref = b.citation_ref)",
+            ident(CITATIONS_BULK)
+        ));
+    }
+    conn.execute_batch(&format!("CREATE TEMP VIEW {} AS {sql}", ident(CITATIONS))).map_err(duck)?;
+    Ok(())
+}
+
+fn create_saved_views(conn: &Connection, views: Vec<&RelationMeta>) -> CoreResult<()> {
+    let mut pending = views;
+    while !pending.is_empty() {
+        let mut failed = Vec::new();
+        let mut last_err = String::new();
+        for rel in &pending {
+            let def = rel.sql_def.as_deref().unwrap_or("SELECT NULL WHERE false");
+            if let Err(e) = conn.execute_batch(&format!("CREATE TEMP VIEW {} AS {def}", ident(&rel.name))) {
+                last_err = format!("saved view {}: {e}", rel.name);
+                failed.push(*rel);
+            }
+        }
+        if failed.len() == pending.len() {
+            return Err(CoreError::Query(last_err));
+        }
+        pending = failed;
+    }
+    Ok(())
+}
+
+/// Create every relation `sql` can reach on `conn`, loading only the snapshot rows those relations use.
+pub fn install(conn: &Connection, snap: &CatalogSnapshot, sql: &str) -> CoreResult<()> {
+    let needed = reachable(sql, snap);
+    let rels: Vec<&RelationMeta> =
+        snap.relations.iter().filter(|r| needed.contains(&r.name.to_lowercase())).collect();
+    let bulk: BTreeSet<&str> =
+        rels.iter().filter(|r| r.kind == RelationKind::Bulk).map(|r| r.name.as_str()).collect();
+    let mutable: BTreeSet<&str> =
+        rels.iter().filter(|r| r.kind == RelationKind::Mutable).map(|r| r.name.as_str()).collect();
+
+    load(
+        conn,
+        "__ll_parts",
+        &["relation", "part_id", "added_rev"],
+        snap.bulk_parts
+            .iter()
+            .filter(|p| bulk.contains(p.relation.as_str()))
+            .map(|p| vec![s(&p.relation), s(&p.part_id), Some(p.added_rev.to_string())])
+            .collect(),
+    )?;
+    load(
+        conn,
+        "__ll_tombstones",
+        &["relation", "unit_id", "min_rev"],
+        snap.bulk_tombstones
+            .iter()
+            .filter(|t| bulk.contains(t.relation.as_str()))
+            .map(|t| vec![s(&t.relation), s(&t.unit_id), Some(t.min_rev.to_string())])
+            .collect(),
+    )?;
+    load(
+        conn,
+        "__ll_overrides",
+        &["target_relation", "subject_key_json", "field", "value_json", "unit_ref", "reviewer", "updated_rev", "updated_at"],
+        snap.overrides
+            .iter()
+            .filter(|o| bulk.contains(o.target_relation.as_str()) || needed.contains(UNMATCHED_OVERRIDES))
+            .map(|o| {
+                vec![
+                    s(&o.target_relation),
+                    s(&o.subject_key_json),
+                    s(&o.field),
+                    s(&o.value_json),
+                    s(&o.unit_ref),
+                    o.reviewer.clone(),
+                    Some(o.updated_rev.to_string()),
+                    s(&o.updated_at),
+                ]
+            })
+            .collect(),
+    )?;
+    load(
+        conn,
+        "__ll_mutable_rows",
+        &["relation", "row_json", "unit_ref"],
+        snap.mutable_rows
+            .iter()
+            .filter(|m| !m.deleted && mutable.contains(m.relation.as_str()))
+            .map(|m| vec![s(&m.relation), s(&m.row_json), s(&m.unit_ref)])
+            .collect(),
+    )?;
+
+    for rel in &rels {
+        match rel.kind {
+            RelationKind::Bulk => create_bulk(conn, snap, rel)?,
+            RelationKind::Mutable => create_mutable(conn, rel)?,
+            RelationKind::View => {}
+        }
+    }
+    if needed.contains(UNMATCHED_OVERRIDES) {
+        create_unmatched(conn, snap, &rels)?;
+    }
+    if needed.contains(CITATIONS) && !rels.iter().any(|r| r.name == CITATIONS) {
+        load(
+            conn,
+            "__ll_mutable_citations",
+            &["citation_ref", "unit_ref", "kind", "version", "payload_json", "quote", "label"],
+            snap.mutable_citations
+                .iter()
+                .map(|c| {
+                    vec![
+                        s(&c.citation_ref),
+                        s(&c.unit_ref),
+                        s(&c.kind),
+                        Some(c.version.to_string()),
+                        s(&c.payload_json),
+                        c.quote.clone(),
+                        c.label.clone(),
+                    ]
+                })
+                .collect(),
+        )?;
+        create_citations(conn, bulk.contains(CITATIONS_BULK))?;
+    }
+    for name in SYSTEM_TABLES {
+        if !needed.contains(name) || rels.iter().any(|r| r.name.to_lowercase() == name) {
+            continue;
+        }
+        if name == "reviews" {
+            load(
+                conn,
+                name,
+                &["layer", "target", "reviewer", "aspect", "verdict", "note", "expected_results_sig", "reviewed_at", "updated_rev"],
+                snap.reviews
+                    .iter()
+                    .map(|r| {
+                        vec![
+                            s(&r.layer),
+                            s(&r.target),
+                            s(&r.reviewer),
+                            s(&r.aspect),
+                            s(&r.verdict),
+                            r.note.clone(),
+                            s(&r.expected_results_sig),
+                            s(&r.reviewed_at),
+                            Some(r.updated_rev.to_string()),
+                        ]
+                    })
+                    .collect(),
+            )?;
+        } else {
+            load(
+                conn,
+                name,
+                &["path", "sha256", "size_bytes", "mtime_ns", "unit_ref"],
+                snap.files
+                    .iter()
+                    .map(|f| {
+                        vec![
+                            s(&f.path),
+                            s(&f.sha256),
+                            Some(f.size_bytes.to_string()),
+                            Some(f.mtime_ns.to_string()),
+                            s(&f.unit_ref),
+                        ]
+                    })
+                    .collect(),
+            )?;
+        }
+    }
+    create_saved_views(conn, rels.iter().copied().filter(|r| r.kind == RelationKind::View).collect())?;
+    Ok(())
+}
