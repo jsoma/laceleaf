@@ -103,7 +103,7 @@ AUTO_KMEANS_THRESHOLD = AUTO_DBSCAN_THRESHOLD
 _PAGE_MODES = ("all", "first", "mean")
 _METHODS = ("auto", "agglomerative", "dbscan", "kmeans")
 _DEFAULT_AGGLOMERATIVE_THRESHOLD = 0.35
-_DEFAULT_DBSCAN_THRESHOLD = 0.25
+_DEFAULT_DBSCAN_THRESHOLD = 0.2
 
 
 _CHUNK = 1024   # rows per block of pairwise distances: memory is _CHUNK x n, never n x n
@@ -638,7 +638,7 @@ def cluster(  # noqa: PLR0913 (one setting per option)
     - `method="auto"` (default) runs `"agglomerative"` up to `AUTO_DBSCAN_THRESHOLD` (20,000) rows and `"dbscan"`
       above that, preserving `-1` for ungrouped rows. Pass `k=` (without `threshold=`) to run k-means instead.
     - `threshold` is a cosine distance from 0 to 2. When omitted, conservative defaults apply (`0.35` for
-      `"agglomerative"`, `0.25` for `"dbscan"`), chosen to favor clean groups over recall and leave uncertain rows
+      `"agglomerative"`, `0.2` for `"dbscan"`), chosen to favor clean groups over recall and leave uncertain rows
       at `-1`. The right threshold depends on your embedding model, corpus, and method, so it will often differ from
       these defaults: expect to tune it on a sample of your data. Lowering it splits groups and leaves more rows at
       `-1`; raising it merges more rows and, for `"dbscan"`, can chain unrelated items into one large cluster.

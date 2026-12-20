@@ -1060,9 +1060,9 @@ def test_cluster_uses_conservative_default_thresholds(
 ) -> None:
     from laceleaf_tools.vectors import similarity
 
-    # Build 3 rings of 3 vectors each with pairwise cosine distances ~0.18, ~0.30, and ~0.45:
-    # - 0.18 groups under both conservative defaults (dbscan 0.25 and agglomerative 0.35)
-    # - 0.30 groups under agglomerative's 0.35 default, stays -1 under dbscan's 0.25 default
+    # Build 3 rings of 3 vectors each with pairwise cosine distances ~0.15, ~0.23, and ~0.45:
+    # - 0.15 groups under both conservative defaults (dbscan 0.2 and agglomerative 0.35)
+    # - 0.23 groups under agglomerative's 0.35 default, stays -1 under dbscan's 0.2 default
     # - 0.45 stays -1 under both conservative defaults
     def _ring(axis: int, dist: float) -> list[list[float]]:
         b_mag = math.sqrt(dist / 1.5)
@@ -1077,7 +1077,7 @@ def test_cluster_uses_conservative_default_thresholds(
 
     rows = [
         {"id": f"{ring_name}_{i}", "vec": v}
-        for ring_name, axis, dist in (("tight", 0, 0.18), ("mid", 1, 0.30), ("wide", 2, 0.45))
+        for ring_name, axis, dist in (("tight", 0, 0.15), ("mid", 1, 0.23), ("wide", 2, 0.45))
         for i, v in enumerate(_ring(axis, dist))
     ]
     b.add_table("rings", rows, key="id")
@@ -1116,14 +1116,14 @@ def test_cluster_uses_conservative_default_thresholds(
     assert {by_id_db[f"mid_{i}"] for i in range(3)} == {-1}
     assert {by_id_db[f"wide_{i}"] for i in range(3)} == {-1}
 
-    # Above AUTO_DBSCAN_THRESHOLD with threshold=None: auto uses DBSCAN's tighter conservative default (0.25)
+    # Above AUTO_DBSCAN_THRESHOLD with threshold=None: auto uses DBSCAN's tighter conservative default (0.2)
     monkeypatch.setattr(similarity, "AUTO_DBSCAN_THRESHOLD", 5)
     b["rings"].run(tt.cluster(), into="def_auto_big", strict=True)
     assert _clusters_for("def_auto_big") == db_rows
 
     # Docstring documents both conservative defaults and warns that the right threshold depends on model/corpus
     doc = tt.cluster.__doc__ or ""
-    assert "0.35" in doc and "0.25" in doc and "model" in doc and "corpus" in doc
+    assert "0.35" in doc and "0.2" in doc and "model" in doc and "corpus" in doc
 
 
 def test_cluster_rejects_ambiguous_auto_args_and_runs_kmeans_without_threshold(b: laceleaf.Bucket) -> None:
