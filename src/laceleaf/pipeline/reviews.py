@@ -483,13 +483,25 @@ def export_patch(b: Bucket, layer: str | None = None, reviewer: str | None = Non
             "edits": [], "reviews": entries}
 
 
+def _or(value: Any, default: Any) -> Any:
+    """`value`, or `default` when it is missing or empty; other falsy values (0, false) stay to fail type checks."""
+    return default if value is None or value == "" else value
+
+
+def _scalar_key(value: Any, table: str) -> tuple[Any, ...]:
+    parts = value if isinstance(value, list) else [value]
+    if not all(v is None or isinstance(v, (str, int, float)) for v in parts):
+        raise LaceleafError("invalid_argument", f"key values in a patch edit to {table!r} are scalars, not {value!r}")
+    return tuple(parts)
+
+
 def _entry(raw: object, default: str) -> dict[str, Any]:
     if not isinstance(raw, Mapping):
         raise LaceleafError("invalid_argument", f"each patch review is an object, not {raw!r}")
     e = {"layer": raw.get("layer"), "target": raw.get("target"), "verdict": raw.get("verdict"),
-         "aspect": raw.get("aspect") or "", "note": raw.get("note") or "", "reviewer": raw.get("reviewer") or default,
-         "sample": raw.get("sample"), "reviewed_at": raw.get("reviewed_at") or None,
-         "expected_results_sig": raw.get("expected_results_sig")}
+         "aspect": _or(raw.get("aspect"), ""), "note": _or(raw.get("note"), ""),
+         "reviewer": _or(raw.get("reviewer"), default), "sample": raw.get("sample"),
+         "reviewed_at": _or(raw.get("reviewed_at"), None), "expected_results_sig": raw.get("expected_results_sig")}
     for name in ("layer", "target"):
         if not isinstance(e[name], str) or not e[name]:
             raise LaceleafError("invalid_argument", f"a patch review needs a {name}, not {e[name]!r}")
@@ -504,6 +516,14 @@ def _entry(raw: object, default: str) -> dict[str, Any]:
     return e
 
 
+def _check_edit_keys(e: Mapping[str, Any]) -> None:
+    """Refuse an edit whose rows or delete_keys name a key twice: a collapsed edit touches each key once."""
+    keys = [_scalar_key([r[k] for k in e["key"]], e["table"]) for r in e["rows"]]
+    keys += [_scalar_key(k, e["table"]) for k in e["delete_keys"]]
+    if len(set(keys)) != len(keys):
+        raise LaceleafError("invalid_argument", f"a patch edit to {e['table']!r} names a key more than once; collapse it first")
+
+
 def _edit(raw: object, default: str) -> dict[str, Any]:
     if not isinstance(raw, Mapping):
         raise LaceleafError("invalid_argument", f"each patch edit is an object, not {raw!r}")
@@ -511,7 +531,7 @@ def _edit(raw: object, default: str) -> dict[str, Any]:
     e["rows"] = [] if e["rows"] is None else e["rows"]
     e["delete_keys"] = [] if e["delete_keys"] is None else e["delete_keys"]
     e["expected_unit_refs"] = [] if e["expected_unit_refs"] is None else e["expected_unit_refs"]
-    e["reviewer"] = e["reviewer"] or default
+    e["reviewer"] = _or(e["reviewer"], default)
     if not isinstance(e["table"], str) or not e["table"]:
         raise LaceleafError("invalid_argument", f"a patch edit needs a table, not {e['table']!r}")
     key = e["key"]
@@ -527,6 +547,7 @@ def _edit(raw: object, default: str) -> dict[str, Any]:
     for name in ("delete_keys", "expected_unit_refs"):
         if not isinstance(e[name], list):
             raise LaceleafError("invalid_argument", f"a patch edit's {name} is a list, not {e[name]!r}")
+    _check_edit_keys(e)
     if type(e["partial"]) is not bool and e["partial"] is not None:
         raise LaceleafError("invalid_argument", f"partial must be true or false, not {e['partial']!r}")
     e["partial"] = bool(e["partial"])
@@ -692,7 +713,7 @@ def apply_patch(b: Bucket, patch: Mapping[str, Any], *, dry_run: bool = False) -
     raw_edits = patch.get("edits", [])
     if not isinstance(raw_edits, list):
         raise LaceleafError("invalid_argument", "a patch's edits is a list")
-    default = patch.get("reviewer") or ""
+    default = _or(patch.get("reviewer"), "")
     if not isinstance(default, str):
         raise LaceleafError("invalid_argument", f"the patch reviewer must be a string, not {default!r}")
     edits = [_edit(raw, default) for raw in raw_edits]

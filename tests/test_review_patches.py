@@ -141,6 +141,9 @@ def test_reconfirming_a_unit_that_needs_a_recheck_is_applied(tmp_path):
     {"layer": "ex", "target": "src:1.0", "verdict": "unsure"},
     {"layer": "ex", "target": "src:1.0", "verdict": "retracted"},
     {"layer": "ex", "target": "src:1.0", "verdict": "correct", "reviewed_at": 1766000000000},
+    {"layer": "ex", "target": "src:1.0", "verdict": "correct", "aspect": 0},
+    {"layer": "ex", "target": "src:1.0", "verdict": "correct", "note": False},
+    {"layer": "ex", "target": "src:1.0", "verdict": "correct", "reviewer": []},
 ])
 def test_a_malformed_entry_refuses_the_whole_patch_before_writing(tmp_path, entry):
     mine = _bucket(tmp_path / "mine.bucket")
@@ -255,6 +258,10 @@ def test_an_edit_to_a_relation_that_is_not_a_keyed_table_is_reported_not_fatal(t
     {"table": "people", "key": ["id"], "rows": [{"name": "no key"}]},
     {"table": "people", "key": ["id"], "rows": "p1"},
     {"table": "", "key": ["id"]},
+    {"table": "people", "key": ["id"], "rows": [{"id": "p2", "name": "B"}], "delete_keys": ["p2"]},
+    {"table": "people", "key": ["id"], "delete_keys": ["p2", "p2"]},
+    {"table": "people", "key": ["id"], "rows": [{"id": ["x"], "name": "B"}]},
+    {"table": "people", "key": ["id"], "rows": [], "reviewer": 0},
 ])
 def test_a_malformed_edit_refuses_the_whole_patch_before_writing(tmp_path, edit):
     b = _bucket(tmp_path / "b.bucket")
