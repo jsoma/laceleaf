@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use rusqlite::Transaction;
@@ -110,32 +111,37 @@ pub struct CatalogSnapshot {
     pub reviews: Vec<ReviewRecord>,
 }
 
+/// Which row-level catalog data a snapshot loads. Relation metadata is always loaded.
+/// `relations: None` means every relation's parts, tombstones, mutable rows and overrides.
+#[derive(Debug, Clone, Default)]
+pub struct Want {
+    pub relations: Option<BTreeSet<String>>,
+    pub citations: bool,
+    pub files: bool,
+    pub reviews: bool,
+    pub retained_blobs: bool,
+}
+
+impl Want {
+    pub fn everything() -> Self {
+        Self { relations: None, citations: true, files: true, reviews: true, retained_blobs: true }
+    }
+}
+
 /// Read all catalog metadata, active Parquet part paths, tombstones, and mutable tables
 /// from a single SQLite read transaction.
 pub fn read_snapshot(tx: &Transaction<'_>, bucket_dir: &Path) -> CoreResult<CatalogSnapshot> {
+    read_snapshot_for(tx, bucket_dir, |_, _| Want::everything())
+}
+
+/// Like `read_snapshot`, but `select` sees relation metadata and the distinct override targets
+/// first and decides which row-level tables to read, all in the same transaction.
+pub fn read_snapshot_for(
+    tx: &Transaction<'_>,
+    bucket_dir: &Path,
+    select: impl FnOnce(&[RelationMeta], &[String]) -> Want,
+) -> CoreResult<CatalogSnapshot> {
     let head_rev = current_head_rev(tx)?;
-
-    let files = {
-        let mut stmt = tx.prepare(
-            "SELECT path, sha256, size_bytes, mtime_ns, unit_ref FROM files ORDER BY path",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok(FileRecord {
-                path: r.get(0)?,
-                sha256: r.get(1)?,
-                size_bytes: r.get(2)?,
-                mtime_ns: r.get(3)?,
-                unit_ref: r.get(4)?,
-            })
-        })?;
-        rows.collect::<Result<Vec<_>, _>>()?
-    };
-
-    let retained_blob_shas = {
-        let mut stmt = tx.prepare("SELECT DISTINCT sha256 FROM retained_blobs ORDER BY sha256")?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        rows.collect::<Result<Vec<_>, _>>()?
-    };
 
     let relations = {
         let mut stmt = tx.prepare(
@@ -172,12 +178,50 @@ pub fn read_snapshot(tx: &Transaction<'_>, bucket_dir: &Path) -> CoreResult<Cata
         out
     };
 
-    let bulk_parts = {
+    let targets: Vec<String> = {
+        let mut stmt = tx.prepare("SELECT DISTINCT target_relation FROM overrides")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    let want = select(&relations, &targets);
+    // A JSON array of relation names, or NULL for every relation.
+    let names: Option<String> =
+        want.relations.as_ref().map(|r| serde_json::to_string(r)).transpose()?;
+    // `?1 IS NULL OR ...` would hide the relation index from SQLite's planner, so the filter is built per case.
+    let in_names = |col: &str| match names {
+        Some(_) => format!("{col} IN (SELECT value FROM json_each(?1))"),
+        None => "?1 IS NULL".to_string(),
+    };
+
+    let files = if !want.files { Vec::new() } else {
         let mut stmt = tx.prepare(
-            "SELECT relation, part_id, rel_path, row_count, added_rev
-             FROM bulk_parts WHERE retired_rev IS NULL ORDER BY relation, added_rev, part_id",
+            "SELECT path, sha256, size_bytes, mtime_ns, unit_ref FROM files ORDER BY path",
         )?;
         let rows = stmt.query_map([], |r| {
+            Ok(FileRecord {
+                path: r.get(0)?,
+                sha256: r.get(1)?,
+                size_bytes: r.get(2)?,
+                mtime_ns: r.get(3)?,
+                unit_ref: r.get(4)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    let retained_blob_shas = if !want.retained_blobs { Vec::new() } else {
+        let mut stmt = tx.prepare("SELECT DISTINCT sha256 FROM retained_blobs ORDER BY sha256")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    let bulk_parts = {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT relation, part_id, rel_path, row_count, added_rev
+             FROM bulk_parts WHERE retired_rev IS NULL AND {} ORDER BY relation, added_rev, part_id",
+            in_names("relation")
+        ))?;
+        let rows = stmt.query_map([&names], |r| {
             let rel_path: String = r.get(2)?;
             Ok(ActiveBulkPart {
                 relation: r.get(0)?,
@@ -192,10 +236,11 @@ pub fn read_snapshot(tx: &Transaction<'_>, bucket_dir: &Path) -> CoreResult<Cata
     };
 
     let bulk_tombstones = {
-        let mut stmt = tx.prepare(
-            "SELECT relation, unit_id, min_rev FROM bulk_tombstones ORDER BY relation, unit_id",
-        )?;
-        let rows = stmt.query_map([], |r| {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT relation, unit_id, min_rev FROM bulk_tombstones WHERE {} ORDER BY relation, unit_id",
+            in_names("relation")
+        ))?;
+        let rows = stmt.query_map([&names], |r| {
             Ok(BulkTombstone {
                 relation: r.get(0)?,
                 unit_id: r.get(1)?,
@@ -206,11 +251,12 @@ pub fn read_snapshot(tx: &Transaction<'_>, bucket_dir: &Path) -> CoreResult<Cata
     };
 
     let mutable_rows = {
-        let mut stmt = tx.prepare(
+        let mut stmt = tx.prepare(&format!(
             "SELECT relation, key_json, row_json, unit_ref, deleted, updated_rev, reviewer, updated_at
-             FROM mutable_rows WHERE deleted = 0 ORDER BY relation, key_json",
-        )?;
-        let rows = stmt.query_map([], |r| {
+             FROM mutable_rows WHERE deleted = 0 AND {} ORDER BY relation, key_json",
+            in_names("relation")
+        ))?;
+        let rows = stmt.query_map([&names], |r| {
             Ok(MutableRowRecord {
                 relation: r.get(0)?,
                 key_json: r.get(1)?,
@@ -226,11 +272,12 @@ pub fn read_snapshot(tx: &Transaction<'_>, bucket_dir: &Path) -> CoreResult<Cata
     };
 
     let overrides = {
-        let mut stmt = tx.prepare(
+        let mut stmt = tx.prepare(&format!(
             "SELECT target_relation, subject_key_json, field, value_json, unit_ref, reviewer, updated_rev, updated_at
-             FROM overrides ORDER BY target_relation, subject_key_json, field",
-        )?;
-        let rows = stmt.query_map([], |r| {
+             FROM overrides WHERE {} ORDER BY target_relation, subject_key_json, field",
+            in_names("target_relation")
+        ))?;
+        let rows = stmt.query_map([&names], |r| {
             Ok(OverrideRecord {
                 target_relation: r.get(0)?,
                 subject_key_json: r.get(1)?,
@@ -245,7 +292,7 @@ pub fn read_snapshot(tx: &Transaction<'_>, bucket_dir: &Path) -> CoreResult<Cata
         rows.collect::<Result<Vec<_>, _>>()?
     };
 
-    let mutable_citations = {
+    let mutable_citations = if !want.citations { Vec::new() } else {
         let mut stmt = tx.prepare(
             "SELECT citation_ref, unit_ref, kind, version, payload_json, quote, label, updated_rev
              FROM mutable_citations ORDER BY citation_ref",
@@ -265,7 +312,7 @@ pub fn read_snapshot(tx: &Transaction<'_>, bucket_dir: &Path) -> CoreResult<Cata
         rows.collect::<Result<Vec<_>, _>>()?
     };
 
-    let reviews = {
+    let reviews = if !want.reviews { Vec::new() } else {
         let mut stmt = tx.prepare(
             "SELECT layer, target, reviewer, aspect, verdict, note, expected_results_sig, reviewed_at, updated_rev
              FROM reviews ORDER BY layer, target, reviewer, aspect",
