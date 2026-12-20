@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
 import sys
 import warnings
+import wave
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -88,7 +90,7 @@ def _vector_table(b: laceleaf.Bucket) -> None:
 def test_cluster_pages_is_deterministic_with_a_seed(b: laceleaf.Bucket) -> None:
     _vector_table(b)
     b["vecs"].run(tt.cluster(method="kmeans", k=3, seed=7), into="c1")
-    b["vecs"].run(tt.cluster(method="kmeans", k=3, seed=7, center=False), into="c2")
+    b["vecs"].run(tt.cluster(method="kmeans", k=3, seed=7, center=True), into="c2")
     first = b.sql("SELECT file, page, cluster, distance FROM c1 ORDER BY file, page").fetchall()
     assert len(first) == 28   # one row per page
     groups: dict[str, set[int]] = {}
@@ -112,7 +114,7 @@ def test_cluster_files_and_the_density_method(b: laceleaf.Bucket) -> None:
     assert len(rows) == 10 and rows["odd.pdf"] == -1
     assert len({rows[f"g{g}_{f}.pdf"] for g in range(3) for f in range(3)}) == 3
     assert b.sql("SELECT tightness, size FROM means WHERE file = 'odd.pdf'").fetchone() == (None, None)
-    b["vecs"].run(tt.cluster(), into="by_page")   # the default: every page, agglomerative, groups of 3 or more
+    b["vecs"].run(tt.cluster(threshold=0.8), into="by_page")   # every page, agglomerative, groups of 3 or more
     by_page = b.sql("SELECT file, cluster FROM by_page").fetchall()
     assert len(by_page) == 28 and dict(by_page)["odd.pdf"] == -1
     assert len({c for f, c in by_page if f != "odd.pdf"}) == 3
@@ -309,10 +311,10 @@ def test_cluster_checks_vectors_and_skips_null_ones(b: laceleaf.Bucket) -> None:
         b.add_table(f"bad{i}", [{"id": 1, "file": "a.pdf", "page": 1, "vec": [1.0, 0.0]},
                                 {"id": 2, "file": "b.pdf", "page": 1, "vec": bad}], key="id")
         with pytest.raises(laceleaf.LaceleafError, match="bad[0-9]:2"):
-            b[f"bad{i}"].run(tt.cluster(column="vec"), into=f"bad{i}_c", strict=True)
+            b[f"bad{i}"].run(tt.cluster(column="vec", threshold=0.8), into=f"bad{i}_c", strict=True)
     b.add_table("gaps", [{"id": 0, "file": "z.pdf", "page": 1, "vec": None}]
                 + [{"id": i, "file": f"f{i}.pdf", "page": 1, "vec": [1.0, 0.0]} for i in range(1, 4)], key="id")
-    b["gaps"].run(tt.cluster(), into="gaps_c", strict=True)
+    b["gaps"].run(tt.cluster(threshold=0.8), into="gaps_c", strict=True)
     assert b.sql("SELECT file, cluster, size FROM gaps_c ORDER BY file").fetchall() == [
         ("f1.pdf", 0, 3), ("f2.pdf", 0, 3), ("f3.pdf", 0, 3)]
 
@@ -583,8 +585,8 @@ def _clusters(b: laceleaf.Bucket, rel: laceleaf.Relation, into: str, **settings:
 
 def test_identical_vectors_form_one_group_after_centering(b: laceleaf.Bucket) -> None:
     rel = _rows(b, "same", [[1.0, 0.0]] * 4)
-    for method in ("agglomerative", "kmeans"):
-        rows = _clusters(b, rel, f"same_{method}", method=method)
+    for method, extra in (("agglomerative", {"threshold": 0.8}), ("dbscan", {"threshold": 0.8}), ("kmeans", {})):
+        rows = _clusters(b, rel, f"same_{method}", method=method, center=True, **extra)
         assert [(c, d, n) for _f, c, d, n in rows] == [(0, 0.0, 4)] * 4, method
 
 
@@ -593,20 +595,20 @@ def test_identical_rows_among_other_vectors(b: laceleaf.Bucket) -> None:
     rel = _rows(b, "mixed", [[1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [5.0, 0.0, 0.0],
                              [0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0]])
     for center in (True, False):
-        by_file = {f: (c, d, n) for f, c, d, n in _clusters(b, rel, f"mixed_{center}", center=center)}
+        by_file = {f: (c, d, n) for f, c, d, n in _clusters(b, rel, f"mixed_{center}", center=center, threshold=0.8)}
         assert [by_file[f"f{i}.pdf"] for i in range(3)] == [(0, 0.0, 3)] * 3
         assert {by_file[f"f{i}.pdf"][0] for i in range(3, 6)} == {-1}
 
 
 def test_zero_input_rows_are_identical(b: laceleaf.Bucket) -> None:
     rel = _rows(b, "zeros", [[0.0, 0.0], [0.0, 0.0], [1.0, 0.0], [-1.0, 0.0]])
-    rows = _clusters(b, rel, "zeros_c", center=False, min_size=2)
+    rows = _clusters(b, rel, "zeros_c", center=False, threshold=0.8, min_size=2)
     assert [(c, d) for _f, c, d, _n in rows] == [(0, 0.0), (0, 0.0), (-1, 1.0), (-1, 1.0)]
 
 
 def test_uncentered_rows_keep_their_direction_at_any_length(b: laceleaf.Bucket) -> None:
     rel = _rows(b, "codex", [[1.0, 0.0], [-1.0, 0.0], [0.0, 1e10]])
-    assert [r[1] for r in _clusters(b, rel, "codex_c", center=False, min_size=2)] == [-1, -1, -1]
+    assert [r[1] for r in _clusters(b, rel, "codex_c", center=False, threshold=0.8, min_size=2)] == [-1, -1, -1]
 
 
 def _partition(rows: list[tuple[Any, ...]]) -> set[frozenset[str]]:
@@ -621,8 +623,8 @@ def test_scaling_one_row_does_not_change_the_groups(b: laceleaf.Bucket) -> None:
             [0.1, 3.0, 0.2, 0.0], [-0.2, 2.8, 0.0, 0.3], [0.0, 3.2, -0.1, 0.0],
             [0.2, 0.1, 0.0, 3.0]]
     for center in (True, False):
-        for method in ("agglomerative", "kmeans"):
-            settings = {"center": center, "method": method, **({"k": 3} if method == "kmeans" else {})}
+        for method in ("agglomerative", "dbscan", "kmeans"):
+            settings = {"center": center, "method": method, **({"k": 3} if method == "kmeans" else {"threshold": 0.8})}
             want = _partition(_clusters(b, _rows(b, f"base_{center}_{method}", base), f"bc_{center}_{method}", **settings))
             assert len(want) == 3
             for i in (0, 3, 6):
@@ -644,7 +646,7 @@ def test_first_pages_ignore_inner_pages(b: laceleaf.Bucket) -> None:
         b.add_table(name, rows, key="id")
         return b[name]
 
-    got = [_clusters(b, table(f"first_{i}", inner), f"first_{i}_c", pages="first", min_size=2)
+    got = [_clusters(b, table(f"first_{i}", inner), f"first_{i}_c", pages="first", threshold=0.8, min_size=2, center=True)
            for i, inner in enumerate(([1.0, 0.0, 0.0], [0.0, 0.0, 1e10], [0.0, 0.0, -1.0]))]
     assert got[0] == got[1] == got[2]
     assert len({c for _f, c, _d, _n in got[0]}) == 2
@@ -652,26 +654,38 @@ def test_first_pages_ignore_inner_pages(b: laceleaf.Bucket) -> None:
 
 def test_one_and_two_rows_follow_each_methods_rules(b: laceleaf.Bucket) -> None:
     one = _rows(b, "one", [[1.0, 0.0]])
-    assert [r[1] for r in _clusters(b, one, "one_agg")] == [-1]                    # below min_size=3
-    assert [r[1] for r in _clusters(b, one, "one_agg1", min_size=1)] == [0]
+    assert [r[1] for r in _clusters(b, one, "one_agg", threshold=0.8)] == [-1]                    # below min_size=3
+    assert [r[1] for r in _clusters(b, one, "one_agg1", threshold=0.8, min_size=1)] == [0]
+    assert [r[1] for r in _clusters(b, one, "one_db", method="dbscan", threshold=0.8)] == [-1]
+    assert [r[1] for r in _clusters(b, one, "one_db1", method="dbscan", threshold=0.8, min_size=1)] == [0]
     assert [r[1] for r in _clusters(b, one, "one_km", method="kmeans", k=2)] == [0]
     assert [r[1] for r in _clusters(b, one, "one_auto", method="kmeans")] == [0]
 
     opposite = _rows(b, "opposite", [[1.0, 0.0], [-1.0, 0.0]])
-    assert [r[1] for r in _clusters(b, opposite, "opp_agg")] == [-1, -1]
-    assert [r[1] for r in _clusters(b, opposite, "opp_agg1", min_size=1)] == [0, 1]   # 2 apart, over threshold
+    assert [r[1] for r in _clusters(b, opposite, "opp_agg", threshold=0.8)] == [-1, -1]
+    assert [r[1] for r in _clusters(b, opposite, "opp_agg1", threshold=0.8, min_size=1)] == [0, 1]   # 2 apart, over threshold
     assert [r[1] for r in _clusters(b, opposite, "opp_loose", min_size=2, threshold=2.0)] == [0, 0]
+    assert [r[1] for r in _clusters(b, opposite, "opp_db_loose", method="dbscan", min_size=2, threshold=2.0)] == [0, 0]
     assert sorted(r[1] for r in _clusters(b, opposite, "opp_km", method="kmeans", k=2)) == [0, 1]
     assert [r[1] for r in _clusters(b, opposite, "opp_auto", method="kmeans")] == [0, 0]
 
     twins = _rows(b, "twins", [[0.3, 0.4]] * 2)
-    assert [r[1] for r in _clusters(b, twins, "twins_agg")] == [-1, -1]
-    assert [(r[1], r[2]) for r in _clusters(b, twins, "twins_agg2", min_size=2)] == [(0, 0.0), (0, 0.0)]
+    assert [r[1] for r in _clusters(b, twins, "twins_agg", threshold=0.8)] == [-1, -1]
+    assert [(r[1], r[2]) for r in _clusters(b, twins, "twins_agg2", threshold=0.8, min_size=2)] == [(0, 0.0), (0, 0.0)]
+    assert [(r[1], r[2]) for r in _clusters(b, twins, "twins_db2", method="dbscan", threshold=0.8, min_size=2)] == [
+        (0, 0.0), (0, 0.0)
+    ]
 
 
 def test_cluster_settings_are_checked(b: laceleaf.Bucket) -> None:
     rel = _rows(b, "chk", [[1.0, 0.0]])
-    for bad in ({"k": 0}, {"min_size": 0}, {"threshold": 3.0}, {"max_k": 1}, {"pages": "some"}):
+    for bad in (
+        {"k": 0},
+        {"min_size": 0, "threshold": 0.5},
+        {"threshold": 3.0},
+        {"max_k": 1, "method": "kmeans"},
+        {"pages": "some", "threshold": 0.5},
+    ):
         with pytest.raises(laceleaf.LaceleafError):
             rel.run(tt.cluster(**bad), into="chk_c", strict=True)
 
@@ -679,10 +693,10 @@ def test_cluster_settings_are_checked(b: laceleaf.Bucket) -> None:
 def test_an_explicit_column_must_exist(b: laceleaf.Bucket) -> None:
     rel = _rows(b, "named", [[1.0, 0.0]] * 3)
     with pytest.raises(laceleaf.LaceleafError, match="'vce' is not in the selection"):
-        rel.run(tt.cluster(column="vce"), into="named_c", strict=True)
+        rel.run(tt.cluster(column="vce", threshold=0.8), into="named_c", strict=True)
     b.add_table("named_gap", [{"id": 0, "file": "z.pdf", "page": 1, "vec": None}]
                 + [{"id": i, "file": f"f{i}.pdf", "page": 1, "vec": [1.0, 0.0]} for i in range(1, 4)], key="id")
-    b["named_gap"].run(tt.cluster(column="vec"), into="named_gap_c", strict=True)   # a NULL cell is still skipped
+    b["named_gap"].run(tt.cluster(column="vec", threshold=0.8), into="named_gap_c", strict=True)   # a NULL cell is still skipped
     assert b.sql("SELECT count(*), min(cluster) FROM named_gap_c").fetchone() == (3, 0)
 
 
@@ -690,19 +704,19 @@ def test_an_explicit_column_must_exist(b: laceleaf.Bucket) -> None:
 def test_rows_near_the_float_limits_keep_their_direction(b: laceleaf.Bucket, size: float) -> None:
     name = "huge" if size > 1 else "tiny"
     rel = _rows(b, name, [[size, 0.0], [0.0, size], [size, size * 1e-3]])
-    rows = _clusters(b, rel, f"{name}_c", center=False, min_size=2)
+    rows = _clusters(b, rel, f"{name}_c", center=False, threshold=0.8, min_size=2)
     by_file = {f: (c, d) for f, c, d, _n in rows}
     assert by_file["f0.pdf"][0] == by_file["f2.pdf"][0] == 0 and by_file["f1.pdf"][0] == -1
     assert by_file["f0.pdf"][1] < 1e-5 and by_file["f1.pdf"][1] == pytest.approx(1.0, abs=1e-3)
     perpendicular = _rows(b, f"{name}_perp", [[size, 0.0], [0.0, size]])
-    assert [r[1] for r in _clusters(b, perpendicular, f"{name}_perp_c", center=False, min_size=2)] == [-1, -1]
+    assert [r[1] for r in _clusters(b, perpendicular, f"{name}_perp_c", center=False, threshold=0.8, min_size=2)] == [-1, -1]
 
 
 @pytest.mark.parametrize("scale", [1e-200, 1.0, 1e20, 1e200])
 def test_cluster_groups_one_direction_at_extreme_lengths(b: laceleaf.Bucket, scale: float) -> None:
     rel = _rows(b, "scaled", [[x * scale for x in v] for v in ([1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [5.0, 0.0, 0.0],
                                                              [0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0])])
-    by_file = {f: (c, d, n) for f, c, d, n in _clusters(b, rel, "scaled_c", center=False)}
+    by_file = {f: (c, d, n) for f, c, d, n in _clusters(b, rel, "scaled_c", center=False, threshold=0.8)}
     assert [by_file[f"f{i}.pdf"] for i in range(3)] == [(0, 0.0, 3)] * 3
     assert {by_file[f"f{i}.pdf"][0] for i in range(3, 6)} == {-1}
 
@@ -988,50 +1002,314 @@ def test_silhouettes_matches_dense_oracle_across_edge_cases() -> None:
     check(np.empty((0, 4)), np.empty(0, dtype=int), "empty")
 
 
-def test_cluster_auto_switches_to_kmeans_above_threshold(b: laceleaf.Bucket, monkeypatch: pytest.MonkeyPatch) -> None:
+def _dense_dbscan(x: Any, eps: float, min_samples: int) -> Any:
+    """Brute-force n x n reference cosine DBSCAN matching _dbscan's exact contract."""
+    n = len(x)
+    if n == 0:
+        return np.empty(0, dtype=int)
+    if eps == 0.0:
+        _, inv, counts = np.unique(x, axis=0, return_inverse=True, return_counts=True)
+        inv = inv.reshape(-1)
+        first = np.array([int(np.flatnonzero(inv == g)[0]) for g in range(len(counts))])
+        order = np.argsort(first)
+        kept = counts[order] >= min_samples
+        rank = np.empty(len(order), dtype=int)
+        rank[order] = np.where(kept, np.cumsum(kept) - 1, -1)
+        return rank[inv]
+    dist = _dense_distances(x, x)
+    np.fill_diagonal(dist, 0.0)
+    adj = dist <= eps
+    is_core = adj.sum(axis=1) >= min_samples
+    core_comp = np.full(n, -1, dtype=int)
+    comp_id = 0
+    for i in range(n):
+        if not is_core[i] or core_comp[i] >= 0:
+            continue
+        core_comp[i] = comp_id
+        queue = [i]
+        head = 0
+        while head < len(queue):
+            u = queue[head]
+            head += 1
+            for v in np.flatnonzero(adj[u] & is_core):
+                vi = int(v)
+                if core_comp[vi] < 0:
+                    core_comp[vi] = comp_id
+                    queue.append(vi)
+        comp_id += 1
+    labels = core_comp.copy()
+    for i in range(n):
+        if is_core[i]:
+            continue
+        cores = np.flatnonzero(adj[i] & is_core)
+        if len(cores):
+            best = min(cores.tolist(), key=lambda c: (float(dist[i, c]), int(core_comp[c]), int(c)))
+            labels[i] = core_comp[best]
+    grouped = labels >= 0
+    if not grouped.any():
+        return labels
+    _, inv, counts = np.unique(labels[grouped], return_inverse=True, return_counts=True)
+    kept = counts >= min_samples
+    out = np.full(n, -1, dtype=int)
+    out[grouped] = np.where(kept, np.cumsum(kept) - 1, -1)[inv]
+    return out
+
+
+def test_cluster_requires_threshold_and_rejects_ambiguous_auto_args(b: laceleaf.Bucket) -> None:
+    _vector_table(b)
+    for bad_kwargs in ({}, {"method": "agglomerative"}, {"method": "dbscan"}):
+        with pytest.raises(laceleaf.LaceleafError) as exc:
+            b["vecs"].run(tt.cluster(**bad_kwargs), into="missing_thr", strict=True)
+        assert exc.value.code == "invalid_argument"
+        msg = str(exc.value)
+        assert "threshold=" in msg and "0.3" in msg and "0.8" in msg and "center=True" in msg
+
+    with pytest.raises(laceleaf.LaceleafError) as exc:
+        b["vecs"].run(tt.cluster(k=3, threshold=0.3), into="ambiguous", strict=True)
+    assert exc.value.code == "invalid_argument"
+    assert "k=" in str(exc.value) and "threshold=" in str(exc.value)
+
+    # Explicit k= under method="auto" and explicit method="kmeans" still run without threshold=
+    b["vecs"].run(tt.cluster(k=3, seed=7), into="auto_k", strict=True)
+    b["vecs"].run(tt.cluster(method="kmeans", k=3, seed=7), into="explicit_k", strict=True)
+    b["vecs"].run(tt.cluster(method="kmeans", max_k=6, seed=7), into="explicit_best_k", strict=True)
+    assert (
+        b.sql("SELECT source_ref, cluster, distance FROM auto_k ORDER BY source_ref").fetchall()
+        == b.sql("SELECT source_ref, cluster, distance FROM explicit_k ORDER BY source_ref").fetchall()
+    )
+    assert b.sql("SELECT count(DISTINCT cluster) FROM explicit_best_k").fetchone()[0] in (3, 4)
+
+
+def test_cluster_default_uncentered_groups_two_similar_clips(b: laceleaf.Bucket) -> None:
+    sim = 0.95
+    v1 = [1.0, 0.0]
+    v2 = [sim, math.sqrt(1.0 - sim * sim)]
+    b.add_table("clips", [{"id": "c1", "vec": v1}, {"id": "c2", "vec": v2}], key="id")
+
+    for method in ("agglomerative", "dbscan"):
+        b["clips"].run(tt.cluster(method=method, threshold=0.1, min_size=2), into=f"uncentered_{method}", strict=True)
+        assert b.sql(f"SELECT cluster, size FROM uncentered_{method} ORDER BY source_ref").fetchall() == [(0, 2), (0, 2)]
+
+        b["clips"].run(
+            tt.cluster(method=method, threshold=0.1, min_size=2, center=True), into=f"centered_{method}", strict=True
+        )
+        assert b.sql(f"SELECT cluster, size FROM centered_{method} ORDER BY source_ref").fetchall() == [(-1, None), (-1, None)]
+
+
+def test_cluster_generic_non_pdf_audio_turns_and_source_ref_join(b: laceleaf.Bucket, tmp_path: Path) -> None:
+    drop = tmp_path / "audio"
+    drop.mkdir()
+    with wave.open(str(drop / "hearing.wav"), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"\x00\x00" * 16000 * 12)
+    b.sync_folder("files", drop)
+
+    @laceleaf.tool(columns={"t0": float, "t1": float, "vec": list[float]})
+    def fake_turns(f: laceleaf.File) -> list[dict[str, Any]]:
+        return [
+            {"t0": 0.0, "t1": 2.0, "vec": [1.0, 0.05, 0.0, 0.0], "cite": f.cite(t0=0.0, t1=2.0)},
+            {"t0": 2.0, "t1": 4.0, "vec": [0.99, -0.04, 0.0, 0.0], "cite": f.cite(t0=2.0, t1=4.0)},
+            {"t0": 4.0, "t1": 6.0, "vec": [0.98, 0.02, 0.01, 0.0], "cite": f.cite(t0=4.0, t1=6.0)},
+            {"t0": 6.0, "t1": 8.0, "vec": [0.0, 1.0, 0.03, 0.0], "cite": f.cite(t0=6.0, t1=8.0)},
+            {"t0": 8.0, "t1": 10.0, "vec": [-0.03, 0.99, -0.02, 0.0], "cite": f.cite(t0=8.0, t1=10.0)},
+            {"t0": 10.0, "t1": 11.0, "vec": [0.0, 0.0, 0.0, 1.0], "cite": f.cite(t0=10.0, t1=11.0)},   # outlier
+            {"t0": 11.0, "t1": 11.3, "vec": None, "cite": f.cite(t0=11.0, t1=11.3)},                    # short, no vec
+        ]
+
+    b.run(fake_turns, over="files", into="audio_turns", strict=True)
+    b["audio_turns"].run(tt.cluster(threshold=0.3, min_size=2), into="turn_clusters", strict=True)
+
+    joined = b.sql(
+        "SELECT t.t0, t.t1, c.source_ref, t.unit_ref, c.file, c.page, c.page_ref, c.cluster, c.cite, t.cite "
+        "FROM audio_turns t LEFT JOIN turn_clusters c ON c.source_ref = t.unit_ref ORDER BY t.t0"
+    ).fetchall()
+    assert len(joined) == 7
+    # Speaker A (3 turns), Speaker B (2 turns), outlier (-1), short turn (NULL)
+    spk_a = {r[7] for r in joined[:3]}
+    spk_b = {r[7] for r in joined[3:5]}
+    assert len(spk_a) == 1 and len(spk_b) == 1 and spk_a != spk_b and (spk_a | spk_b) == {0, 1}
+    assert joined[5][7] == -1
+    assert joined[6][7] is None and joined[6][2] is None
+    for row in joined[:6]:
+        assert row[2] == row[3]                           # source_ref matches input unit_ref
+        assert row[4] == "hearing.wav" and row[5] is None and row[6] is None
+        assert row[8] == row[9] and len(row[8]) == 1      # cite preserved
+        cited = b.read(row[8][0])
+        assert cited.file == "hearing.wav"
+
+    # Also verify a generic non-PDF table with no file column (e.g. face crops) leaves file/page/page_ref NULL
+    b.add_table(
+        "face_crops",
+        [
+            {"id": "f0", "t0": 0.0, "t1": 1.0, "vec": [1.0, 0.02, 0.0]},
+            {"id": "f1", "t0": 1.0, "t1": 2.0, "vec": [0.99, -0.02, 0.0]},
+            {"id": "f2", "t0": 2.0, "t1": 3.0, "vec": [0.0, 1.0, 0.01]},
+            {"id": "f3", "t0": 3.0, "t1": 4.0, "vec": [0.01, 0.99, -0.02]},
+            {"id": "f4", "t0": 4.0, "t1": 5.0, "vec": [0.0, 0.0, 1.0]},   # outlier
+            {"id": "f5", "t0": 5.0, "t1": 5.2, "vec": None},               # no vector
+        ],
+        key="id",
+    )
+    b["face_crops"].run(tt.cluster(threshold=0.4, min_size=2), into="face_clusters", strict=True)
+    faces = b.sql(
+        "SELECT f.id, c.source_ref, f.unit_ref, c.file, c.page, c.page_ref, c.cluster "
+        "FROM face_crops f LEFT JOIN face_clusters c ON c.source_ref = f.unit_ref ORDER BY f.id"
+    ).fetchall()
+    assert len(faces) == 6
+    assert faces[0][6] == faces[1][6] and faces[2][6] == faces[3][6] and {faces[0][6], faces[2][6]} == {0, 1}
+    assert faces[4][6] == -1 and faces[5][6] is None and faces[5][1] is None
+    for row in faces[:5]:
+        assert row[1] == row[2] and row[3] is None and row[4] is None and row[5] is None
+
+
+def test_cluster_pages_mean_sets_source_ref_to_file_ref_and_label_clusters_works(clustered: laceleaf.Bucket) -> None:
+    b = clustered
+    file_refs = dict(b.sql("SELECT file, unit_ref FROM files").fetchall())
+    vec_refs = dict(b.sql("SELECT (file, page), unit_ref FROM vecs").fetchall())
+
+    # pages="all": source_ref is each input row's unit_ref; cluster_pages + label_clusters work with threshold=0.8, center=True
+    b["vecs"].run(tt.cluster(pages="all", threshold=0.8, center=True, min_size=2), into="page_clusters", strict=True)
+    all_rows = b.sql("SELECT file, page, source_ref, page_ref, cluster FROM page_clusters").fetchall()
+    assert len(all_rows) == 8
+    for f, p, sref, pref, _c in all_rows:
+        assert sref == vec_refs[(f, p)]
+        assert pref is not None and f"p{p}." in pref
+    tt.cluster_pages(b["page_clusters"]).run(
+        tt.label_clusters(engine="tfidf", input_mode="text"), into="page_labels", reference="page_clusters", strict=True
+    )
+    assert b.sql("SELECT count(*) FROM page_labels").fetchone()[0] >= 1
+
+    # pages="first": source_ref is page 1's input row unit_ref
+    b["vecs"].run(tt.cluster(pages="first", threshold=0.8, center=True, min_size=2), into="first_clusters", strict=True)
+    for f, p, sref in b.sql("SELECT file, page, source_ref FROM first_clusters").fetchall():
+        assert p == 1 and sref == vec_refs[(f, 1)]
+
+    # pages="mean": source_ref identifies the file (parsed.file_ref), NOT page 1's page_ref
+    b["vecs"].run(tt.cluster(pages="mean", threshold=0.8, center=True, min_size=2), into="mean_clusters", strict=True)
+    mean_rows = b.sql("SELECT file, source_ref, page_ref FROM mean_clusters").fetchall()
+    assert len(mean_rows) == 4
+    for f, sref, pref in mean_rows:
+        assert sref == file_refs[f]
+        assert sref != pref and "p1." not in sref
+
+
+def test_dbscan_matches_brute_force_oracle() -> None:
+    from laceleaf.search.vectors import unit_rows
+    from laceleaf_tools.vectors.similarity import _cluster_stats, _dbscan
+
+    def assert_parity(x: Any, eps: float, min_samples: int, *, check_ann: bool = False) -> None:
+        want = _dense_dbscan(x, eps, min_samples)
+        got = _dbscan(x, eps, min_samples, use_ann=False)
+        np.testing.assert_array_equal(got, want)
+        got_stats = _cluster_stats(x, got)
+        want_stats = _dense_stats(x, want)
+        np.testing.assert_array_equal(got_stats[0], want_stats[0])
+        np.testing.assert_allclose(got_stats[1], want_stats[1], rtol=0, atol=1e-9)
+        np.testing.assert_allclose(got_stats[2], want_stats[2], rtol=0, atol=1e-9)
+        if check_ann:
+            got_ann = _dbscan(x, eps, min_samples, use_ann=True)
+            np.testing.assert_array_equal(got_ann, want)
+
+    # Multi-cluster + noise blobs (including n=1300 > _CHUNK=1024 to exercise multi-block scanning)
+    for n, seed, eps, min_samples in (
+        (120, 0, 0.3, 3),
+        (120, 1, 0.5, 4),
+        (120, 2, 0.8, 3),
+        (1300, 3, 0.45, 5),
+    ):
+        x = _blobs(n, seed, dim=12, groups=8, noise=0.5)
+        assert_parity(x, eps, min_samples, check_ann=(n <= 120))
+
+    # Explicit border points: one strictly closer to cluster 1, one equidistant to clusters 0 and 1 (tie -> cluster 0)
+    c0 = np.array([[1.0, 0.0, 0.0]] * 3)
+    c1 = np.array([[0.0, 1.0, 0.0]] * 3)
+    border_tie = unit_rows(np.array([[1.0, 1.0, 0.0]]))          # distance ~0.2929 to both c0 and c1
+    border_c1 = unit_rows(np.array([[0.3, 0.95, 0.0]]))          # closer to c1 (~0.046) than c0 (~0.699)
+    outlier = np.array([[0.0, 0.0, 1.0]])
+    x_border = np.vstack([c0, c1, border_tie, border_c1, outlier])
+    assert_parity(x_border, eps=0.35, min_samples=3, check_ann=True)
+    lab = _dbscan(x_border, eps=0.35, min_samples=3, use_ann=False)
+    assert lab[6] == lab[0] and lab[7] == lab[3] and lab[8] == -1
+
+    # eps == 0.0: exact identical groups (including [1, 1]/sqrt(2) rounding case and near-duplicates)
+    x_eps0 = unit_rows(
+        np.array([[1.0, 1.0], [1.0, 1.0], [1.0, 1.0], [1.0, 0.0], [1.0, 1e-9], [0.0, 0.0], [0.0, 0.0]])
+    )
+    assert_parity(x_eps0, eps=0.0, min_samples=2, check_ann=True)
+    assert _dbscan(x_eps0, eps=0.0, min_samples=2).tolist() == [0, 0, 0, -1, -1, 1, 1]
+
+    # Zero vectors: all-zero and mixed with unit vectors below and at eps=1.0
+    assert_parity(np.zeros((5, 4)), eps=0.3, min_samples=3, check_ann=True)
+    rng = np.random.default_rng(9)
+    x_zero = _blobs(60, 4, dim=6, groups=3, noise=0.3)
+    x_zero[rng.choice(60, size=6, replace=False)] = 0.0
+    assert_parity(x_zero, eps=0.3, min_samples=3, check_ann=True)
+    assert_parity(x_zero, eps=1.0, min_samples=3, check_ann=True)
+
+    # Edge cases: min_samples=1 and all-noise
+    assert_parity(x_border, eps=0.35, min_samples=1, check_ann=True)
+    assert_parity(x_border, eps=0.1, min_samples=20, check_ann=True)
+
+
+def test_cluster_auto_switches_to_dbscan_above_threshold(b: laceleaf.Bucket, monkeypatch: pytest.MonkeyPatch) -> None:
     from laceleaf_tools.vectors import similarity
 
     _vector_table(b)   # 28 page rows across 10 files (3 groups of 9 + 1 outlier odd.pdf)
 
     # At or below threshold (28 <= 28): stays on agglomerative, preserves outlier (-1), no warning
-    monkeypatch.setattr(similarity, "AUTO_KMEANS_THRESHOLD", 28)
+    monkeypatch.setattr(similarity, "AUTO_DBSCAN_THRESHOLD", 28)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         b["vecs"].run(tt.cluster(threshold=0.8, min_size=3), into="at_limit", strict=True)
     assert not caught
     assert dict(b.sql("SELECT file, cluster FROM at_limit").fetchall())["odd.pdf"] == -1
 
-    # Above threshold (28 > 20): switches to kmeans silently when threshold/min_size are omitted
-    monkeypatch.setattr(similarity, "AUTO_KMEANS_THRESHOLD", 20)
+    # Above threshold (28 > 20): switches cleanly to dbscan (USearch ANN when installed), honoring threshold, min_size, -1
+    monkeypatch.setattr(similarity, "AUTO_DBSCAN_THRESHOLD", 20)
+    ann_calls: list[int] = []
+    real_ann = similarity._dbscan_ann
+
+    def spy_ann(x: Any, eps: float, min_samples: int, index_cls: Any) -> Any:
+        ann_calls.append(len(x))
+        return real_ann(x, eps, min_samples, index_cls)
+
+    monkeypatch.setattr(similarity, "_dbscan_ann", spy_ann)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        b["vecs"].run(tt.cluster(k=3, seed=7), into="auto_km_k", strict=True)
-        b["vecs"].run(tt.cluster(max_k=6, seed=7), into="auto_km_best", strict=True)
+        b["vecs"].run(tt.cluster(threshold=0.5, min_size=3), into="auto_dbscan", strict=True)
     assert not caught
-    b["vecs"].run(tt.cluster(method="kmeans", k=3, seed=7), into="explicit_km_k", strict=True)
-    b["vecs"].run(tt.cluster(method="kmeans", max_k=6, seed=7), into="explicit_km_best", strict=True)
+    if similarity._try_usearch_index() is not None:
+        assert ann_calls == [28]
+    b["vecs"].run(tt.cluster(method="dbscan", threshold=0.5, min_size=3), into="explicit_dbscan", strict=True)
     assert (
-        b.sql("SELECT file, page, cluster, distance FROM auto_km_k ORDER BY file, page").fetchall()
-        == b.sql("SELECT file, page, cluster, distance FROM explicit_km_k ORDER BY file, page").fetchall()
+        b.sql("SELECT source_ref, cluster, distance FROM auto_dbscan ORDER BY source_ref").fetchall()
+        == b.sql("SELECT source_ref, cluster, distance FROM explicit_dbscan ORDER BY source_ref").fetchall()
     )
-    assert (
-        b.sql("SELECT file, page, cluster, distance FROM auto_km_best ORDER BY file, page").fetchall()
-        == b.sql("SELECT file, page, cluster, distance FROM explicit_km_best ORDER BY file, page").fetchall()
-    )
-    assert b.sql("SELECT min(cluster) FROM auto_km_k").fetchone() == (0,)   # kmeans assigns every row
+    by_file = dict(b.sql("SELECT file, cluster FROM auto_dbscan").fetchall())
+    assert by_file["odd.pdf"] == -1
+    assert len({c for f, c in by_file.items() if f != "odd.pdf"}) == 3
 
-    # Explicit threshold / min_size on auto-switch emits UserWarning and still runs kmeans
-    for name, kwargs, expected_terms in (
-        ("warn_thr", {"threshold": 0.5, "k": 3}, ("threshold", "agglomerative")),
-        ("warn_min", {"min_size": 4, "k": 3}, ("min_size", "agglomerative")),
-        ("warn_both", {"threshold": 0.8, "min_size": 3, "k": 3}, ("threshold", "min_size", "agglomerative")),
-    ):
-        with pytest.warns(UserWarning) as record:
-            b["vecs"].run(tt.cluster(**kwargs), into=name, strict=True)
-        msg = str(record[0].message)
-        for term in expected_terms:
-            assert term in msg, msg
-        assert b.sql(f"SELECT min(cluster) FROM {name}").fetchone() == (0,)
+    # Fallback when usearch is absent: still uses exact blocked cosine DBSCAN, never drops -1
+    exact_calls: list[int] = []
+    real_exact = similarity._dbscan_exact
+
+    def spy_exact(x: Any, eps: float, min_samples: int) -> Any:
+        exact_calls.append(len(x))
+        return real_exact(x, eps, min_samples)
+
+    monkeypatch.setattr(similarity, "_try_usearch_index", lambda: None)
+    monkeypatch.setattr(similarity, "_dbscan_exact", spy_exact)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        b["vecs"].run(tt.cluster(threshold=0.5, min_size=3), into="auto_dbscan_fallback", strict=True)
+    assert not caught
+    assert exact_calls == [28]
+    assert (
+        b.sql("SELECT source_ref, cluster, distance FROM auto_dbscan_fallback ORDER BY source_ref").fetchall()
+        == b.sql("SELECT source_ref, cluster, distance FROM auto_dbscan ORDER BY source_ref").fetchall()
+    )
 
     # Explicit method="agglomerative" above threshold stays on agglomerative without warning
     with warnings.catch_warnings(record=True) as caught:
@@ -1047,6 +1325,6 @@ def test_cluster_auto_switches_to_kmeans_above_threshold(b: laceleaf.Bucket, mon
     assert not caught
     assert dict(b.sql("SELECT file, cluster FROM reduced_first").fetchall())["odd.pdf"] == -1
 
-    # Invalid method error lists auto, kmeans, agglomerative
-    with pytest.raises(laceleaf.LaceleafError, match="auto.*kmeans.*agglomerative"):
-        b["vecs"].run(tt.cluster(method="bogus"), into="bad_method", strict=True)
+    # Invalid method error lists auto, agglomerative, dbscan, kmeans
+    with pytest.raises(laceleaf.LaceleafError, match="auto.*agglomerative.*dbscan.*kmeans"):
+        b["vecs"].run(tt.cluster(method="bogus", threshold=0.5), into="bad_method", strict=True)

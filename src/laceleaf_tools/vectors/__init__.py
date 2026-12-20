@@ -15,6 +15,7 @@ from .embed import (
     unregister_embedder,
 )
 from .similarity import (
+    AUTO_DBSCAN_THRESHOLD,
     AUTO_KMEANS_THRESHOLD,
     LabellerRef,
     LabelSample,
@@ -28,6 +29,7 @@ from .similarity import (
 )
 
 __all__ = [
+    "AUTO_DBSCAN_THRESHOLD",
     "AUTO_KMEANS_THRESHOLD",
     "DEFAULT_EXACT_PAIR_LIMIT",
     "Embedder",

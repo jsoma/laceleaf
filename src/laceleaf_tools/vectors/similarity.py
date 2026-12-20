@@ -2,7 +2,8 @@
 
 - `page_fingerprint()` writes pdfsplitter's 256-bit DCT page hash as a +1/-1 `vec`, so `Relation.similar` ranks pages
   by layout. pdfsplitter's similarity percentage is `50 * (1 + score)`.
-- `cluster()` is a selection tool over a vector layer. It writes one row per page (or per file) with its cluster.
+- `cluster()` is a selection tool over any vector layer. It writes one row per vector (or per file) with its cluster
+  and `source_ref` to join back to the input layer.
 - `label_clusters()` names each cluster from a few sample pages through a registered labeller (`litellm` or the
   offline `tfidf`); `register_labeller` adds others.
 """
@@ -15,7 +16,6 @@ import json
 import math
 import re
 import unicodedata
-import warnings
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -36,6 +36,7 @@ from .._common._llm import completion_text, request
 from .._common._registry import EngineRef, EngineRegistry, copy_tool_metadata
 
 __all__ = [
+    "AUTO_DBSCAN_THRESHOLD",
     "AUTO_KMEANS_THRESHOLD",
     "LabelSample",
     "LabellerRef",
@@ -96,11 +97,15 @@ def page_fingerprint(page: laceleaf.Page, *, dpi: int = 28) -> dict[str, Any]:
 # ---------------------------------------------------------------------------------------------------------------
 # cluster
 
-AUTO_KMEANS_THRESHOLD = 20_000
-_DEFAULT_THRESHOLD = 0.8
+AUTO_DBSCAN_THRESHOLD = 20_000
+AUTO_KMEANS_THRESHOLD = AUTO_DBSCAN_THRESHOLD
 
 _PAGE_MODES = ("all", "first", "mean")
-_METHODS = ("auto", "kmeans", "agglomerative")
+_METHODS = ("auto", "agglomerative", "dbscan", "kmeans")
+_THRESHOLD_HELP = (
+    "threshold= is required (cosine distance 0..2, e.g. 0.3 for voiceprints, "
+    "0.4-0.5 for faces, or 0.8 with center=True for page_fingerprint)"
+)
 
 
 _CHUNK = 1024   # rows per block of pairwise distances: memory is _CHUNK x n, never n x n
@@ -283,6 +288,197 @@ def _agglomerative(
     return np.where(kept, np.cumsum(kept) - 1, -1)[group]
 
 
+def _filter_min_size(labels: _Array, min_size: int) -> _Array:
+    """Drop clusters smaller than `min_size` to -1 and renumber the rest 0..k-1."""
+    n = len(labels)
+    out = np.full(n, -1, dtype=int)
+    grouped = labels >= 0
+    if not grouped.any():
+        return out
+    _, inv, counts = np.unique(labels[grouped], return_inverse=True, return_counts=True)
+    kept = counts >= min_size
+    out[grouped] = np.where(kept, np.cumsum(kept) - 1, -1)[inv]
+    return out
+
+
+def _try_usearch_index() -> Any | None:
+    try:
+        from usearch.index import Index
+    except ImportError:
+        return None
+    return Index
+
+
+def _dbscan_exact(x: _Array, eps: float, min_samples: int) -> _Array:
+    """Exact two-pass blocked cosine DBSCAN in O(_CHUNK * n) memory."""
+    n = len(x)
+    deg = np.zeros(n, dtype=np.int64)
+    for lo in range(0, n, _CHUNK):
+        hi = min(lo + _CHUNK, n)
+        dist = _cosine_distances(x[lo:hi], x)
+        dist[np.arange(hi - lo), np.arange(lo, hi)] = 0.0
+        deg[lo:hi] = (dist <= eps).sum(axis=1)
+    is_core = deg >= min_samples
+    if not is_core.any():
+        return np.full(n, -1, dtype=int)
+
+    core_idx = np.flatnonzero(is_core)
+    core_x = x[core_idx]
+    m = len(core_idx)
+    core_comp = np.full(m, -1, dtype=int)
+    unvisited = np.ones(m, dtype=bool)
+    comp_id = 0
+    for start in range(m):
+        if not unvisited[start]:
+            continue
+        unvisited[start] = False
+        core_comp[start] = comp_id
+        frontier = np.array([start], dtype=np.int64)
+        while len(frontier):
+            rem = np.flatnonzero(unvisited)
+            if not len(rem):
+                break
+            reached = np.zeros(len(rem), dtype=bool)
+            for lo in range(0, len(frontier), _CHUNK):
+                dist = _cosine_distances(core_x[frontier[lo:lo + _CHUNK]], core_x[rem])
+                reached |= (dist <= eps).any(axis=0)
+            nxt = rem[reached]
+            if not len(nxt):
+                break
+            unvisited[nxt] = False
+            core_comp[nxt] = comp_id
+            frontier = nxt
+        comp_id += 1
+
+    labels = np.full(n, -1, dtype=int)
+    labels[core_idx] = core_comp
+
+    non_core = np.flatnonzero(~is_core)
+    if len(non_core):
+        # Order core points by (cluster ID, row index) so argmin breaks exact distance ties deterministically.
+        core_order = np.lexsort((core_idx, core_comp))
+        ordered_core_x = core_x[core_order]
+        ordered_core_comp = core_comp[core_order]
+        for lo in range(0, len(non_core), _CHUNK):
+            block = non_core[lo:lo + _CHUNK]
+            dist = _cosine_distances(x[block], ordered_core_x)
+            best_pos = np.argmin(dist, axis=1)
+            best_dist = dist[np.arange(len(block)), best_pos]
+            within = best_dist <= eps
+            labels[block[within]] = ordered_core_comp[best_pos[within]]
+
+    return _filter_min_size(labels, min_samples)
+
+
+def _ann_neighbor_graph(x: _Array, eps: float, min_samples: int, index_cls: Any) -> list[dict[int, float]]:
+    """Build a symmetrized `<= eps` cosine neighbor map using an in-memory USearch HNSW index."""
+    n, dim = x.shape
+    k_search = min(n, max(64, min_samples * 8))
+    xf = np.ascontiguousarray(x, dtype=np.float32)
+    index = index_cls(
+        ndim=dim,
+        metric="cos",
+        dtype="f32",
+        connectivity=16,
+        expansion_add=128,
+        expansion_search=max(64, k_search),
+    )
+    index.add(np.arange(n, dtype=np.uint64), xf)
+
+    adj: list[dict[int, float]] = [{i: 0.0} for i in range(n)]
+    eps_prefilter = eps + 1e-4
+    for lo in range(0, n, _CHUNK):
+        hi = min(lo + _CHUNK, n)
+        raw = index.search(xf[lo:hi], k_search)
+        raw_keys = np.asarray(raw.keys)
+        raw_dists = np.asarray(raw.distances)
+        if raw_keys.ndim == 1:
+            raw_keys = raw_keys.reshape(hi - lo, -1)
+            raw_dists = raw_dists.reshape(hi - lo, -1)
+            counts = np.array([int(getattr(raw, "count", raw_keys.shape[1]))], dtype=np.int64)
+        else:
+            counts = np.asarray(raw.counts, dtype=np.int64)
+        for r in range(hi - lo):
+            cnt = int(counts[r])
+            if cnt <= 0:
+                continue
+            rk = raw_keys[r, :cnt]
+            rd = raw_dists[r, :cnt]
+            cands = rk[(rk < n) & (rd <= eps_prefilter)].astype(np.int64)
+            if not len(cands):
+                continue
+            i = lo + r
+            exact = _cosine_distances(x[i:i + 1], x[cands])[0]
+            for j, dij in zip(cands.tolist(), exact.tolist(), strict=True):
+                if j != i and dij <= eps:
+                    adj[i].setdefault(j, float(dij))
+                    adj[j].setdefault(i, float(dij))
+    return adj
+
+
+def _dbscan_from_graph(adj: list[dict[int, float]], min_samples: int) -> _Array:
+    """Core connected components and deterministic nearest-core border assignment on a neighbor map."""
+    n = len(adj)
+    is_core = np.array([len(nb) >= min_samples for nb in adj], dtype=bool)
+    if not is_core.any():
+        return np.full(n, -1, dtype=int)
+
+    core_comp = np.full(n, -1, dtype=int)
+    comp_id = 0
+    for i in range(n):
+        if not is_core[i] or core_comp[i] >= 0:
+            continue
+        core_comp[i] = comp_id
+        queue = [i]
+        head = 0
+        while head < len(queue):
+            u = queue[head]
+            head += 1
+            for v in adj[u]:
+                if is_core[v] and core_comp[v] < 0:
+                    core_comp[v] = comp_id
+                    queue.append(v)
+        comp_id += 1
+
+    labels = core_comp.copy()
+    for i in range(n):
+        if is_core[i]:
+            continue
+        candidates = [(dij, int(core_comp[j]), j) for j, dij in adj[i].items() if is_core[j]]
+        if candidates:
+            labels[i] = min(candidates)[1]
+    return _filter_min_size(labels, min_samples)
+
+
+def _dbscan_ann(x: _Array, eps: float, min_samples: int, index_cls: Any) -> _Array:
+    """Cosine DBSCAN using an in-memory USearch HNSW index for batched neighbor lookup."""
+    return _dbscan_from_graph(_ann_neighbor_graph(x, eps, min_samples, index_cls), min_samples)
+
+
+def _dbscan(x: _Array, eps: float, min_samples: int, *, use_ann: bool = False) -> _Array:
+    """Cosine DBSCAN on unit-or-zero rows.
+
+    Core points have degree >= `min_samples` within cosine distance `<= eps` (counting self). Connected components of
+    core points form clusters; non-core points within `eps` of a core point join the cluster of their nearest core
+    point (tie-broken by lowest cluster ID, then row index). Remaining points and clusters smaller than `min_samples`
+    are left ungrouped (-1). Uses exact blocked cosine distance by default and when `usearch` is absent; when
+    `use_ann=True` and `usearch` is installed, queries an in-memory USearch cosine HNSW index in batches.
+    """
+    n = len(x)
+    if n == 0:
+        return np.empty(0, dtype=int)
+    if eps == 0.0:
+        _sums, _size, _first, parent = _identical_groups(x)
+        _, group, counts = np.unique(parent, return_inverse=True, return_counts=True)
+        kept = counts >= min_samples
+        return np.where(kept, np.cumsum(kept) - 1, -1)[group]
+    if use_ann:
+        index_cls = _try_usearch_index()
+        if index_cls is not None:
+            return _dbscan_ann(x, eps, min_samples, index_cls)
+    return _dbscan_exact(x, eps, min_samples)
+
+
 def _page_ref(row: Any) -> str | None:
     """The PDF page a vector row came from: its input unit, or the unit its first citation is on."""
     candidates = [row.get("input_unit_ref"), getattr(row, "ref", None)]
@@ -335,7 +531,9 @@ def _checked_vector(raw: Any, row: Any, column: str) -> _Array:
 
 @dataclass
 class _Item:
-    file: str
+    source_ref: str
+    file: str | None
+    file_ref: str | None
     page: int | None
     page_ref: str | None
     text: str | None
@@ -343,10 +541,39 @@ class _Item:
     vec: _Array
 
 
+def _validate_cluster_args(  # noqa: PLR0913 (mirrors cluster options)
+    pages: str, method: str, k: int | None, max_k: int, threshold: float | None, min_size: int | None
+) -> None:
+    if pages not in _PAGE_MODES:
+        raise laceleaf.LaceleafError("invalid_argument", f"pages must be one of {_PAGE_MODES}, not {pages!r}")
+    if method not in _METHODS:
+        raise laceleaf.LaceleafError("invalid_argument", f"method must be one of {_METHODS}, not {method!r}")
+    for name, value, low in (("k", k, 1), ("max_k", max_k, 2), ("min_size", min_size, 1)):
+        if value is not None and (type(value) is not int or value < low):
+            raise laceleaf.LaceleafError("invalid_argument", f"{name} must be a whole number of at least {low}, not {value!r}")
+    if threshold is not None and (
+        isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not 0 <= threshold <= 2
+    ):
+        raise laceleaf.LaceleafError("invalid_argument", f"threshold must be a cosine distance from 0 to 2, not {threshold!r}")
+    if method in ("agglomerative", "dbscan") and threshold is None:
+        raise laceleaf.LaceleafError("invalid_argument", f"cluster(method={method!r}): {_THRESHOLD_HELP}")
+    if method == "auto":
+        if k is not None and threshold is not None:
+            raise laceleaf.LaceleafError(
+                "invalid_argument",
+                "cluster(method='auto') accepts either k= (for k-means) or threshold= (for agglomerative/dbscan), not both",
+            )
+        if k is None and threshold is None:
+            raise laceleaf.LaceleafError(
+                "invalid_argument",
+                f"cluster(): {_THRESHOLD_HELP}; or pass k= / method='kmeans'",
+            )
+
+
 @laceleaf.tool(
     columns={
-        "file": str, "page": int, "page_ref": str, "cluster": int, "distance": float, "tightness": float,
-        "size": int, "text": str,
+        "source_ref": str, "file": str, "page": int, "page_ref": str, "cluster": int, "distance": float,
+        "tightness": float, "size": int, "text": str,
     },
     name="cluster",
     input="selection",
@@ -361,62 +588,40 @@ def cluster(  # noqa: PLR0913 (one setting per option)
     max_k: int = 20,
     threshold: float | None = None,
     min_size: int | None = None,
-    center: bool = True,
+    center: bool = False,
     seed: int = 0,
 ) -> list[dict[str, Any]]:
-    """Group the selected vectors. Writes one row per page, or per file with `pages="first"` / `"mean"`.
+    """Group the selected vectors. Writes one row per vector (or per file with `pages="first"` / `"mean"`) with
+    `source_ref` to join back to the input table (`LEFT JOIN` on `source_ref = unit_ref`).
 
-    - `pages="all"` clusters every page; `"first"` only each file's first selected page; `"mean"` one vector per
-      file, the mean of its pages' centered vectors.
-    - Rows are compared by direction: each is scaled to unit length first. `center=True` then subtracts the mean
-      direction of the selected rows (of the first pages with `pages="first"`), so what every page shares does not
-      dominate.
-    - `method="auto"` (the default) uses `"agglomerative"` up to `AUTO_KMEANS_THRESHOLD` (20,000) rows and switches
-      to `"kmeans"` above that; if `threshold` or `min_size` was passed explicitly on a switch, a `UserWarning` is
-      emitted and those options are ignored.
-    - `method="agglomerative"` merges groups (average linkage on cosine distance) while they are closer than
-      `threshold` (default `0.8`), and leaves groups of fewer than `min_size` rows ungrouped (`cluster = -1`);
-      `min_size` defaults to 3 pages, or 2 files with `pages="first"` / `"mean"`.
-    - `method="kmeans"` puts every row in a cluster; `k` above the number of rows is lowered to it, and `k=None`
-      picks k from 2 to `max_k` by mean silhouette (fewer than 3 rows: one group).
-    - Identical rows are at distance 0 from each other, also when centering leaves them as zero vectors, so
-      `threshold=0` groups exactly the rows with identical directions.
-    - Exact distance ties between different rows (rare outside duplicates) can resolve to a different, equally valid
-      average-linkage partition than another merge order would give; the result is the same on every run.
-    - `distance` is the cosine distance to the cluster's centroid (for ungrouped rows, to the nearest one).
-      `tightness` is the cluster's mean silhouette (-1 to 1; higher is tighter), the same on every row of a cluster.
-      Clusters are numbered by tightness, tightest first; `size` counts their rows.
+    - `pages="all"` clusters every row; `"first"` only each file's first selected row; `"mean"` averages each file's
+      vectors and sets `source_ref` to the file ref when page-derived.
+    - Rows are compared by cosine direction (each scaled to unit length). Pass `center=True` to subtract the mean
+      direction first (useful for `page_fingerprint`).
+    - `method="auto"` (default) requires `threshold=` (or `k=` for k-means, not both). With `threshold=`, it runs
+      `"agglomerative"` up to `AUTO_DBSCAN_THRESHOLD` (20,000) rows and `"dbscan"` above that, preserving `-1` for
+      ungrouped rows.
+    - `method="agglomerative"` (average linkage) and `method="dbscan"` (cosine DBSCAN, using `usearch` ANN above
+      `AUTO_DBSCAN_THRESHOLD` when installed) require `threshold=` and leave rows in groups smaller than `min_size`
+      (default 3, or 2 for `pages="first"` / `"mean"`) ungrouped (`cluster = -1`).
+    - `method="kmeans"` puts every row in a cluster; `k=None` picks k from 2 to `max_k` by mean silhouette.
+    - `distance` is the cosine distance to the cluster's centroid (or nearest centroid for `-1`). `tightness` is the
+      cluster's mean silhouette (-1 to 1; higher is tighter); clusters are numbered tightest first.
     """
-    if pages not in _PAGE_MODES:
-        raise laceleaf.LaceleafError("invalid_argument", f"pages must be one of {_PAGE_MODES}, not {pages!r}")
-    if method not in _METHODS:
-        raise laceleaf.LaceleafError("invalid_argument", f"method must be one of {_METHODS}, not {method!r}")
-    for name, value, low in (("k", k, 1), ("max_k", max_k, 2), ("min_size", min_size, 1)):
-        if value is not None and (type(value) is not int or value < low):
-            raise laceleaf.LaceleafError("invalid_argument", f"{name} must be a whole number of at least {low}, not {value!r}")
-    if threshold is not None and (
-        isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not 0 <= threshold <= 2
-    ):
-        raise laceleaf.LaceleafError("invalid_argument", f"threshold must be a cosine distance from 0 to 2, not {threshold!r}")
+    _validate_cluster_args(pages, method, k, max_k, threshold, min_size)
     items = _collect(sel, column)
     if not items:
         return []
     reps, x = _reduce(items, pages, center)
-    use_agglomerative = method == "agglomerative" or (method == "auto" and len(reps) <= AUTO_KMEANS_THRESHOLD)
-    if use_agglomerative:
-        eff_threshold = _DEFAULT_THRESHOLD if threshold is None else threshold
-        labels = _agglomerative(x, eff_threshold, min_size if min_size is not None else (3 if pages == "all" else 2))
-    else:
-        if method == "auto" and (threshold is not None or min_size is not None):
-            ignored = [name for name, val in (("threshold", threshold), ("min_size", min_size)) if val is not None]
-            warnings.warn(
-                f"cluster() switched from agglomerative to kmeans for {len(reps):,} rows "
-                f"(exceeds AUTO_KMEANS_THRESHOLD={AUTO_KMEANS_THRESHOLD:,}); "
-                f"ignoring {' and '.join(ignored)}. Pass method='agglomerative' to force agglomerative clustering.",
-                UserWarning,
-                stacklevel=2,
-            )
+    eff_min_size = min_size if min_size is not None else (3 if pages == "all" else 2)
+    if method == "kmeans" or (method == "auto" and k is not None):
         labels = _kmeans(x, min(k, len(reps)), seed) if k is not None else _best_kmeans(x, max_k, seed)
+    elif method == "dbscan" or (method == "auto" and len(reps) > AUTO_DBSCAN_THRESHOLD):
+        assert threshold is not None
+        labels = _dbscan(x, float(threshold), eff_min_size, use_ann=len(reps) > AUTO_DBSCAN_THRESHOLD)
+    else:
+        assert threshold is not None
+        labels = _agglomerative(x, float(threshold), eff_min_size)
     return _cluster_rows(reps, x, labels)
 
 
@@ -430,23 +635,42 @@ def _collect(sel: laceleaf.Selection, column: str | None) -> list[_Item]:
     items: list[_Item] = []
     for row in rows:
         raw = row.get(vec_col)
-        if raw is None:   # no vector for this row, such as a page with no text
+        if raw is None:   # no vector for this row, such as a page with no text or a short audio turn
             continue
         vec = _checked_vector(raw, row, vec_col)
         page_ref = _page_ref(row)
         parsed = parse_file_unit(page_ref.partition(":")[0], page_ref) if page_ref else None
-        file = row.get("file")
-        if not isinstance(file, str):
-            file = parsed.file_ref if parsed is not None else str(row.ref)
-        page = row.get("page")
-        if not isinstance(page, int):
-            page = parsed.page if parsed is not None else None
+        raw_file = row.get("file")
+        if isinstance(raw_file, str):
+            file: str | None = raw_file
+        elif parsed is not None:
+            file = parsed.file_ref
+        else:
+            file = None
+        raw_page = row.get("page")
+        if isinstance(raw_page, int) and not isinstance(raw_page, bool):
+            page: int | None = raw_page
+        elif parsed is not None:
+            page = parsed.page
+        else:
+            page = None
         text = row.get("text")
-        items.append(_Item(file, page, page_ref, text if isinstance(text, str) else None, row.get("cite"), vec))
+        items.append(
+            _Item(
+                source_ref=str(row.ref),
+                file=file,
+                file_ref=parsed.file_ref if parsed is not None else None,
+                page=page,
+                page_ref=page_ref,
+                text=text if isinstance(text, str) else None,
+                cite=row.get("cite"),
+                vec=vec,
+            )
+        )
     dims = {len(it.vec) for it in items}
     if len(dims) > 1:
         raise laceleaf.LaceleafError("invalid_argument", f"vectors have different lengths: {sorted(dims)}")
-    items.sort(key=lambda it: (it.file, it.page if it.page is not None else 0))
+    items.sort(key=lambda it: (it.file if it.file is not None else "", it.page if it.page is not None else 0, it.source_ref))
     return items
 
 
@@ -474,7 +698,7 @@ def _reduce(items: list[_Item], pages: str, center: bool) -> tuple[list[_Item], 
     """
     by_file: dict[str, list[int]] = defaultdict(list)
     for i, it in enumerate(items):
-        by_file[it.file].append(i)
+        by_file[it.file if it.file is not None else it.source_ref].append(i)
     if pages == "first":
         firsts = [rows[0] for rows in by_file.values()]
         return [items[i] for i in firsts], _directions(np.stack([items[i].vec for i in firsts]), center)
@@ -485,7 +709,11 @@ def _reduce(items: list[_Item], pages: str, center: bool) -> tuple[list[_Item], 
     means = np.stack([x[rows].mean(0) for rows in groups])
     # a file mean that cancels to rounding level, relative to its pages' own lengths, is zero
     tol = np.array([[_RESIDUAL_TOL * float(np.linalg.norm(x[rows], axis=1).mean()) if center else 0.0] for rows in groups])
-    return [items[rows[0]] for rows in groups], unit_rows(means, tol)
+    mean_reps = [
+        replace(items[rows[0]], source_ref=items[rows[0]].file_ref or items[rows[0]].source_ref)
+        for rows in groups
+    ]
+    return mean_reps, unit_rows(means, tol)
 
 
 def _best_kmeans(x: _Array, max_k: int, seed: int) -> _Array:
@@ -531,6 +759,7 @@ def _cluster_rows(reps: list[_Item], x: _Array, labels: _Array) -> list[dict[str
     for i, it in enumerate(reps):
         grouped = bool(clusters[i] >= 0)
         out.append({
+            "source_ref": it.source_ref,
             "file": it.file,
             "page": it.page,
             "page_ref": it.page_ref,
