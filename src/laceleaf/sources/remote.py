@@ -202,33 +202,37 @@ class HttpRemote:
 
     def __init__(self, base: str) -> None: self.base = base.rstrip("/") + "/"
 
-    def _open(self, key: str) -> Any:
+    def _fetch(self, key: str, sink: Any) -> bool:
+        import http.client
         import urllib.error
         import urllib.request
 
+        url = self.base + quote(key)
         try:
-            return urllib.request.urlopen(urllib.request.Request(self.base + quote(key)), timeout=60)
+            with urllib.request.urlopen(url, timeout=60) as resp:
+                sink(resp)
+            return True
         except urllib.error.HTTPError as e:
+            e.close()
             if e.code in (403, 404):
-                return None
-            raise
+                return False
+            raise LaceleafError("unreachable", f"{url} answered HTTP {e.code}") from e
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
+            raise LaceleafError("unreachable", f"cannot fetch {url}: {e}") from e
 
     def keys(self) -> set[str]: raise LaceleafError("read_only", f"{self.base} is served over HTTP and cannot be published to")
     def put(self, key: str, data: Path | bytes) -> None: self.keys()
 
     def get(self, key: str, dest: Path) -> None:
-        resp = self._open(key)
-        if resp is None:
-            raise FileNotFoundError(self.base + key)
-        with resp, open(dest, "wb") as out:
-            shutil.copyfileobj(resp, out)
+        def save(resp: Any) -> None:
+            with open(dest, "wb") as out:
+                shutil.copyfileobj(resp, out)
+        if not self._fetch(key, save):
+            raise LaceleafError("unreachable", f"{self.base}{key} is missing from the published edition")
 
     def read(self, key: str) -> bytes | None:
-        resp = self._open(key)
-        if resp is None:
-            return None
-        with resp:
-            return cast(bytes, resp.read())
+        got: list[bytes] = []
+        return got[0] if self._fetch(key, lambda resp: got.append(resp.read())) else None
 
 
 def is_url(path: object) -> bool: return isinstance(path, str) and path.startswith(("file://", "s3://", "https://", "http://"))
@@ -279,6 +283,8 @@ def connect(url: str, endpoint_url: str | None = None) -> Remote:
     if parts.scheme == "s3" and parts.netloc:
         return S3Remote(parts.netloc, parts.path.strip("/"), _endpoint(url, endpoint_url))
     if parts.scheme in ("https", "http") and parts.netloc:
+        if parts.query or parts.fragment:
+            raise LaceleafError("invalid_argument", f"a published edition URL has no ?query or #fragment, not {url!r}")
         return HttpRemote(url)
     raise LaceleafError("invalid_argument", f"a remote is s3://bucket/prefix, https://host/path or file:///path, not {url!r}")
 
