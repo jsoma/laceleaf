@@ -57,8 +57,15 @@ fn arrow_to_duck(dt: &arrow::datatypes::DataType) -> Option<String> {
 fn json_typed(expr: &str, pointer: &str, ty: &str) -> CoreResult<String> {
     let duck = duck_type(ty)?;
     let pointer = lit(if pointer.is_empty() { "$" } else { pointer });
+    // BLOB values travel as hex strings; TIMESTAMPTZ as RFC 3339 text or integer microseconds since the epoch.
     Ok(match duck.as_str() {
         "VARCHAR" => format!("json_extract_string({expr}, {pointer})"),
+        "BLOB" => format!("from_hex(json_extract_string({expr}, {pointer}))"),
+        "TIMESTAMPTZ" | "TIMESTAMP" => format!(
+            "CASE WHEN json_type({expr}, {pointer}) IN ('BIGINT', 'UBIGINT') \
+             THEN CAST(make_timestamp(CAST(json_extract({expr}, {pointer}) AS BIGINT)) AS {duck}) \
+             ELSE CAST(json_extract_string({expr}, {pointer}) AS {duck}) END"
+        ),
         _ => format!("CAST(json_extract({expr}, {pointer}) AS {duck})"),
     })
 }
