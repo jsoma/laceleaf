@@ -31,6 +31,8 @@ def test_row_hash(case):
 def test_citation_ref(case):
     kinds = {c.__name__: c for c in (Box, TextSpan, TimeRange, WholeFile, WholeUnit, OpaqueLocation)}
     location = kinds[case["kind"]](*case["args"])
+    if isinstance(location, TextSpan):
+        assert location.quote_of(case["text"]) == case["expected_quote"]
     assert citation_ref(case["unit"], location, **case.get("options", {})) == case["expected"]
 
 
