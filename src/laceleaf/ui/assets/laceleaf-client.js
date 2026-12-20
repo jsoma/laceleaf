@@ -27,6 +27,7 @@
 import {
   PATCH_FORMAT,
   REVIEW_VERDICTS,
+  collapseLatestReviews,
   comparePatches,
   createDraftStore,
   decodePatchUrl,
@@ -276,20 +277,33 @@ function stripBlob(cite) {
 
 const REVIEW_TABLE_COLUMNS = "layer VARCHAR, target VARCHAR, verdict VARCHAR, aspect VARCHAR, note VARCHAR, reviewer VARCHAR, sample VARCHAR, reviewed_at VARCHAR";
 
-function sqlLit(value) {
-  return value == null ? "NULL" : `'${String(value).replace(/'/g, "''")}'`;
-}
-
 async function replaceReviewTable(conn, tableName, rows) {
   const qName = quoteIdent(tableName);
-  await conn.query(`CREATE OR REPLACE TABLE ${qName} (${REVIEW_TABLE_COLUMNS})`);
-  const chunkSize = 200;
-  for (let i = 0; i < rows.length; i += chunkSize) {
-    const values = rows.slice(i, i + chunkSize).map((r) => (
-      `(${sqlLit(r.layer)}, ${sqlLit(r.target)}, ${sqlLit(r.verdict)}, ${sqlLit(r.aspect ?? "")}, `
-      + `${sqlLit(r.note ?? "")}, ${sqlLit(r.reviewer ?? "")}, ${sqlLit(r.sample ?? null)}, ${sqlLit(r.reviewed_at ?? "")})`
-    )).join(", ");
-    await conn.query(`INSERT INTO ${qName} VALUES ${values}`);
+  const tmpName = quoteIdent(`__laceleaf_tmp_${tableName}`);
+  await conn.query(`CREATE OR REPLACE TEMP TABLE ${tmpName} (${REVIEW_TABLE_COLUMNS})`);
+  try {
+    if (rows.length) {
+      const stmt = await conn.prepare(`INSERT INTO ${tmpName} VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+      try {
+        for (const r of rows) {
+          await stmt.query(
+            r.layer,
+            r.target,
+            r.verdict,
+            r.aspect ?? "",
+            r.note ?? "",
+            r.reviewer ?? "",
+            r.sample ?? null,
+            r.reviewed_at ?? "",
+          );
+        }
+      } finally {
+        await stmt.close();
+      }
+    }
+    await conn.query(`CREATE OR REPLACE TABLE ${qName} AS SELECT * FROM ${tmpName}`);
+  } finally {
+    await conn.query(`DROP TABLE IF EXISTS ${tmpName}`).catch(() => {});
   }
 }
 
@@ -323,8 +337,8 @@ async function publishedClient(base, manifest, options, manifestId = null) {
   }
 
   async function writeReviewTables(conn) {
-    const draftRows = draftStore ? await draftStore.load(editionId) : [];
-    const peerRows = [...peerPatches.values()].flatMap((p) => p.reviews);
+    const draftRows = collapseLatestReviews(draftStore ? await draftStore.load(editionId) : []);
+    const peerRows = collapseLatestReviews([...peerPatches.values()].flatMap((p) => p.reviews));
     await replaceReviewTable(conn, "draft_reviews", draftRows);
     await replaceReviewTable(conn, "peer_reviews", peerRows);
   }
@@ -532,7 +546,8 @@ async function publishedClient(base, manifest, options, manifestId = null) {
   const client = {
     kind: "published",
     localDrafts,
-    edition: localDrafts ? editionId : manifest,
+    edition: manifest,
+    editionId,
     manifest,
     async query(sql, params = null, { limit = DEFAULT_LIMIT } = {}) {
       const { columns, rows } = await run(sql, params, limit + 1);
@@ -563,6 +578,7 @@ async function publishedClient(base, manifest, options, manifestId = null) {
       notifyDraftChange();
       return { review_id: updated.length, local: true, entry };
     },
+    /** Return the full append-only local draft review log (`exportPatch` and `draft_reviews` collapse to latest). */
     async draftReviews() {
       return draftStore ? draftStore.load(editionId) : [];
     },
@@ -578,13 +594,14 @@ async function publishedClient(base, manifest, options, manifestId = null) {
     async exportPatch({ reviewer } = {}) {
       const reviews = draftStore ? await draftStore.load(editionId) : [];
       const effectiveReviewer = reviewer !== undefined ? String(reviewer) : defaultReviewer;
-      return normalizePatch({
+      const normalized = normalizePatch({
         format: PATCH_FORMAT,
         base_edition: editionId,
         reviewer: effectiveReviewer,
         created_at: new Date().toISOString(),
         reviews,
       });
+      return { ...normalized, reviews: collapseLatestReviews(normalized.reviews) };
     },
     async downloadPatch({ filename = "laceleaf-patch.json", reviewer } = {}) {
       const patch = await client.exportPatch({ reviewer });
@@ -607,10 +624,19 @@ async function publishedClient(base, manifest, options, manifestId = null) {
       const patch = await client.exportPatch({ reviewer });
       return encodePatchUrl(patch, { baseUrl: shareBase });
     },
-    async loadPeerPatch(patchOrFileOrUrl, { name = "peer" } = {}) {
+    async loadPeerPatch(patchOrFileOrUrl, { name } = {}) {
       const patch = await readPatchFromFile(patchOrFileOrUrl);
-      peerPatches.set(String(name || "peer"), patch);
-      await syncDraftTables();
+      const peerKey = name != null && String(name) !== "" ? String(name) : (patch.reviewer || "peer");
+      const hadPrev = peerPatches.has(peerKey);
+      const prev = peerPatches.get(peerKey);
+      peerPatches.set(peerKey, patch);
+      try {
+        await syncDraftTables();
+      } catch (err) {
+        if (hadPrev) peerPatches.set(peerKey, prev);
+        else peerPatches.delete(peerKey);
+        throw err;
+      }
       if (localDrafts) notifyDraftChange();
       const mine = await client.exportPatch();
       return { patch, comparison: comparePatches(mine, patch) };
@@ -682,6 +708,7 @@ export async function connect(source = "/laceleaf", options = {}) {
 export {
   PATCH_FORMAT,
   REVIEW_VERDICTS,
+  collapseLatestReviews,
   comparePatches,
   createDraftStore,
   decodePatchUrl,

@@ -236,14 +236,31 @@ export async function decodePatchUrl(hashOrUrl) {
   }
   let parsed;
   try {
-    parsed = JSON.parse(new TextDecoder().decode(rawBytes));
+    parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(rawBytes));
   } catch (err) {
     throw new Error(`failed to parse patch JSON: ${err?.message || err}`);
   }
   return normalizePatch(parsed);
 }
 
-function collapseLatestReviews(patch) {
+/**
+ * Collapse review entries to the latest entry per `(layer, target, aspect, reviewer)`,
+ * preserving `"retracted"` entries so retractions propagate cleanly on export/apply.
+ */
+export function collapseLatestReviews(entries) {
+  if (!Array.isArray(entries)) {
+    throw new Error("review entries must be an array");
+  }
+  const latest = new Map();
+  for (const entry of entries) {
+    const key = JSON.stringify([entry.layer, entry.target, entry.aspect ?? "", entry.reviewer ?? ""]);
+    if (latest.has(key)) latest.delete(key);
+    latest.set(key, { ...entry });
+  }
+  return [...latest.values()];
+}
+
+function collapseActiveByTarget(patch) {
   const map = new Map();
   for (const entry of patch.reviews) {
     const key = JSON.stringify([entry.layer, entry.target, entry.aspect]);
@@ -272,8 +289,8 @@ function compareKeyTuples(a, b) {
 export function comparePatches(mine, theirs) {
   const normMine = normalizePatch(mine);
   const normTheirs = normalizePatch(theirs);
-  const mineMap = collapseLatestReviews(normMine);
-  const theirsMap = collapseLatestReviews(normTheirs);
+  const mineMap = collapseActiveByTarget(normMine);
+  const theirsMap = collapseActiveByTarget(normTheirs);
   const keys = [...new Set([...mineMap.keys(), ...theirsMap.keys()])]
     .map((k) => ({ key: k, tuple: JSON.parse(k) }))
     .sort((a, b) => compareKeyTuples(a.tuple, b.tuple));
@@ -357,10 +374,9 @@ function createAdapterStore(adapter) {
     return job;
   };
   return {
-    async load(editionId) {
+    load(editionId) {
       const key = String(editionId);
-      const raw = await adapter.get(key);
-      return cloneReviews(raw);
+      return serialize(async () => cloneReviews(await adapter.get(key)));
     },
     append(editionId, entry) {
       const key = String(editionId);

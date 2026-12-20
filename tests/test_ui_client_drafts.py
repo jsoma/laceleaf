@@ -258,6 +258,28 @@ def test_encode_decode_patch_url_and_payload_size() -> None:
       try { await fn(); return null; } catch (e) { return String(e.message || e); }
     };
 
+    // Compress invalid UTF-8 bytes inside gzip to verify fatal UTF-8 decoding
+    const cs = new CompressionStream("gzip");
+    const w = cs.writable.getWriter();
+    const r = cs.readable.getReader();
+    const readBad = (async () => {
+      const parts = [];
+      let total = 0;
+      while (true) {
+        const { done, value } = await r.read();
+        if (done) break;
+        parts.push(value);
+        total += value.byteLength;
+      }
+      const out = new Uint8Array(total);
+      let off = 0;
+      for (const p of parts) { out.set(p, off); off += p.byteLength; }
+      return out;
+    })();
+    await Promise.all([readBad, (async () => { await w.write(new Uint8Array([0xff, 0xfe, 0xfd])); await w.close(); })()]);
+    const badUtf8Gzip = await readBad;
+    const badUtf8B64 = btoa(String.fromCharCode(...badUtf8Gzip)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+
     console.log(JSON.stringify({
       hashOnly,
       fullUrl,
@@ -276,6 +298,7 @@ def test_encode_decode_patch_url_and_payload_size() -> None:
       missingFragmentErr: await captureAsyncErr(() => decodePatchUrl("https://example.org/viewer/")),
       badBase64Err: await captureAsyncErr(() => decodePatchUrl("#patch=!!!not-base64!!!")),
       corruptGzipErr: await captureAsyncErr(() => decodePatchUrl("#patch=AAAA")),
+      badUtf8Err: await captureAsyncErr(() => decodePatchUrl(`#patch=${badUtf8B64}`)),
     }));
     """
     res = _run_node(script)
@@ -290,6 +313,7 @@ def test_encode_decode_patch_url_and_payload_size() -> None:
     assert res["missingFragmentErr"]
     assert res["badBase64Err"]
     assert res["corruptGzipErr"]
+    assert res["badUtf8Err"]
 
 
 @needs_node
@@ -364,7 +388,7 @@ def test_published_client_local_drafts_in_node(tmp_path: Path) -> None:
     script = r"""
     const { connect, encodePatchUrl, PATCH_FORMAT } = await import(process.env.CLIENT_MOD);
 
-    // 1. Default published client (localDrafts falsy) must remain read-only
+    // 1. Default published client (localDrafts falsy) must remain read-only and keep edition === manifest
     const roClient = await connect(process.env.PUB_URL);
     let roErr = null;
     try {
@@ -383,8 +407,14 @@ def test_published_client_local_drafts_in_node(tmp_path: Path) -> None:
     const watchEvents = [];
     const stopWatch = client.watch((rev) => watchEvents.push(rev));
 
+    // Update verdict on found:1.0 (wrong -> ok) to verify exportPatch collapses to 1 latest entry
+    const r0 = await client.review("found", "found:1.0", "wrong", { aspect: "vendor", note: "initial" });
     const r1 = await client.review("found", "found:1.0", "ok", { aspect: "vendor", note: "exact match" });
     const r2 = await client.review("found", "found:2.0", "wrong", { note: "wrong company" });
+    // Retract found:9.0 (ok -> retracted) to verify exportPatch preserves the single retracted entry
+    await client.review("found", "found:9.0", "ok", { note: "temp" });
+    await client.review("found", "found:9.0", "retracted", { note: "withdrawn" });
+
     const drafts = await client.draftReviews();
     const exported = await client.exportPatch();
     const downloaded = await client.downloadPatch({ filename: "alice.json" });
@@ -392,7 +422,7 @@ def test_published_client_local_drafts_in_node(tmp_path: Path) -> None:
 
     const bobPatch = {
       format: PATCH_FORMAT,
-      base_edition: client.edition,
+      base_edition: client.editionId,
       reviewer: "bob",
       created_at: "2026-05-01T12:30:00.000Z",
       reviews: [
@@ -402,7 +432,7 @@ def test_published_client_local_drafts_in_node(tmp_path: Path) -> None:
       ],
     };
     const bobHash = await encodePatchUrl(bobPatch);
-    const loadedPeer = await client.loadPeerPatch(bobHash, { name: "bob" });
+    const loadedPeer = await client.loadPeerPatch(bobHash);
     const directCmp = await client.compareWith(bobPatch);
 
     await client.clearDrafts();
@@ -411,16 +441,20 @@ def test_published_client_local_drafts_in_node(tmp_path: Path) -> None:
 
     console.log(JSON.stringify({
       roLocalDrafts: roClient.localDrafts,
+      roEditionIsManifest: roClient.edition === roClient.manifest && typeof roClient.edition === "object",
+      roEditionId: roClient.editionId,
       roErr,
       kind: client.kind,
       localDrafts: client.localDrafts,
-      edition: client.edition,
+      editionIsManifest: client.edition === client.manifest && typeof client.edition === "object",
+      editionId: client.editionId,
+      r0,
       r1,
       r2,
-      draftCount: drafts.length,
+      draftLogCount: drafts.length,
       exported,
       downloadedFilename: downloaded.filename,
-      downloadedMatchesExport: JSON.parse(downloaded.json).reviews.length === 2,
+      downloadedMatchesExport: JSON.parse(downloaded.json).reviews.length === 3,
       shareUrl,
       loadedSummary: loadedPeer.comparison.summary,
       directSummary: directCmp.summary,
@@ -433,29 +467,38 @@ def test_published_client_local_drafts_in_node(tmp_path: Path) -> None:
         res = _run_node(script, {"PUB_URL": origin + "/"})
 
     assert res["roLocalDrafts"] is False
+    assert res["roEditionIsManifest"] is True
+    assert res["roEditionId"] == edition_id
     assert res["roErr"]["code"] == "read_only"
     assert "read-only" in res["roErr"]["message"]
 
     assert res["kind"] == "published"
     assert res["localDrafts"] is True
-    assert res["edition"] == edition_id
-    assert res["r1"]["local"] is True and res["r1"]["review_id"] == 1
-    assert res["r2"]["local"] is True and res["r2"]["review_id"] == 2
-    assert res["draftCount"] == 2
+    assert res["editionIsManifest"] is True
+    assert res["editionId"] == edition_id
+    assert res["r0"]["local"] is True and res["r0"]["review_id"] == 1
+    assert res["r1"]["local"] is True and res["r1"]["review_id"] == 2
+    assert res["r2"]["local"] is True and res["r2"]["review_id"] == 3
+    assert res["draftLogCount"] == 5
     assert res["exported"]["format"] == "laceleaf-patch@1"
     assert res["exported"]["base_edition"] == edition_id
     assert res["exported"]["reviewer"] == "alice"
-    assert len(res["exported"]["reviews"]) == 2
+    # Collapsed from 5 append-log entries to 3: found:1.0 (ok), found:2.0 (wrong), found:9.0 (retracted)
+    assert [(r["target"], r["verdict"], r["note"]) for r in res["exported"]["reviews"]] == [
+        ("found:1.0", "ok", "exact match"),
+        ("found:2.0", "wrong", "wrong company"),
+        ("found:9.0", "retracted", "withdrawn"),
+    ]
     assert res["downloadedFilename"] == "alice.json"
     assert res["downloadedMatchesExport"] is True
     assert res["shareUrl"].startswith("https://example.org/app/#patch=")
     assert res["loadedSummary"] == {"agree": 1, "disagree": 1, "only_mine": 0, "only_theirs": 1, "total": 3}
     assert res["directSummary"] == res["loadedSummary"]
-    assert res["watchCount"] == 4  # 2 reviews + 1 loadPeerPatch + 1 clearDrafts
+    assert res["watchCount"] == 7  # 5 reviews + 1 loadPeerPatch + 1 clearDrafts
     assert res["afterClearCount"] == 0
 
 
-BROWSER_E2E_PAGE = """<!doctype html>
+BROWSER_E2E_PAGE = r"""<!doctype html>
 <html><head><meta charset="utf-8"></head>
 <body>
 <script type="module">
@@ -463,26 +506,31 @@ import { connect, encodePatchUrl, PATCH_FORMAT } from "./assets/laceleaf-client.
 import * as uiIndex from "./assets/index.js";
 
 window.__runPhase1 = async () => {
+  const ro = await connect("./pub/");
   const client = await connect("./pub/", { localDrafts: true, reviewer: "alice" });
   await client.clearDrafts();
   const found = await client.query('SELECT unit_ref, page FROM "found" ORDER BY page');
   const refs = found.rows.map((r) => r[0]);
 
-  const r1 = await client.review("found", refs[0], "ok", { aspect: "vendor", note: "confirmed Flock" });
+  const trickyNote = "confirmed 'Flock' \\ path \u0000 '); DROP TABLE \"found\"; --";
+  // First mark wrong then update to ok to verify draft_reviews collapses to 1 row
+  await client.review("found", refs[0], "wrong", { aspect: "vendor", note: "initial mistake" });
+  const r1 = await client.review("found", refs[0], "ok", { aspect: "vendor", note: trickyNote });
   const r2 = await client.review("found", refs[1], "wrong", { aspect: "vendor", note: "wrong vendor" });
   const drafts = await client.draftReviews();
   const sqlDrafts = await client.query(
     'SELECT layer, target, verdict, aspect, note, reviewer FROM "draft_reviews" ORDER BY target',
   );
 
-  // Build Bob's peer patch (1 agree, 1 disagree, 1 Bob-only) and encode as #patch=...
+  // Build Bob's peer patch (1 agree, 1 disagree, 1 Bob-only, including NUL + SQLi note) and encode as #patch=...
+  const bobNote = "peer 'note' \\ \u0000 '); SELECT 1; --";
   const bobPatch = {
     format: PATCH_FORMAT,
-    base_edition: client.edition,
+    base_edition: client.editionId,
     reviewer: "bob",
     created_at: "2026-05-01T14:00:00.000Z",
     reviews: [
-      { layer: "found", target: refs[0], verdict: "ok", aspect: "vendor", note: "agree with alice" },
+      { layer: "found", target: refs[0], verdict: "ok", aspect: "vendor", note: bobNote },
       { layer: "found", target: refs[1], verdict: "ok", aspect: "vendor", note: "looks fine to bob" },
       { layer: "found", target: refs[2], verdict: "unsure", aspect: "vendor", note: "needs check" },
     ],
@@ -493,11 +541,16 @@ window.__runPhase1 = async () => {
     kind: client.kind,
     localDrafts: client.localDrafts,
     indexExportsPatch: uiIndex.PATCH_FORMAT === PATCH_FORMAT && uiIndex.encodePatchUrl === encodePatchUrl,
-    edition: client.edition,
+    roEditionIsManifest: ro.edition === ro.manifest && typeof ro.edition === "object",
+    roEditionId: ro.editionId,
+    editionIsManifest: client.edition === client.manifest && typeof client.edition === "object",
+    editionId: client.editionId,
     refs,
+    trickyNote,
+    bobNote,
     r1,
     r2,
-    draftCount: drafts.length,
+    draftLogCount: drafts.length,
     sqlDrafts,
     bobHash,
   };
@@ -512,8 +565,8 @@ window.__runPhase2AfterReload = async () => {
     'SELECT target, verdict, reviewer, note FROM "draft_reviews" ORDER BY target',
   );
 
-  // Load Bob's peer patch straight from location.hash (#patch=...)
-  const loaded = await client.loadPeerPatch(location.hash, { name: "bob" });
+  // Load Bob's peer patch straight from location.hash (#patch=...) without explicit name (defaults to patch.reviewer)
+  const loaded = await client.loadPeerPatch(location.hash);
   const cmp = await client.compareWith(location.hash);
 
   // Join published "found" layer with both "draft_reviews" and "peer_reviews" in real DuckDB-WASM!
@@ -531,17 +584,40 @@ window.__runPhase2AfterReload = async () => {
     ORDER BY f.page
   `);
 
+  const peerNoteSql = await client.query(
+    'SELECT note FROM "peer_reviews" WHERE reviewer = ? ORDER BY target LIMIT 1',
+    ["bob"],
+  );
+
+  // Loading a second peer without explicit name must keep both Bob and Carol in peer_reviews
+  const carolPatch = {
+    format: PATCH_FORMAT,
+    base_edition: client.editionId,
+    reviewer: "carol",
+    created_at: "2026-05-01T14:05:00.000Z",
+    reviews: [
+      { layer: "found", target: loaded.patch.reviews[0].target, verdict: "ok", aspect: "vendor", note: "carol ok" },
+    ],
+  };
+  await client.loadPeerPatch(carolPatch);
+  const peerReviewersSql = await client.query(
+    'SELECT DISTINCT reviewer FROM "peer_reviews" ORDER BY reviewer',
+  );
+
   const exported = await client.exportPatch();
   await client.clearDrafts();
   const afterClearSql = await client.query('SELECT count(*) AS n FROM "draft_reviews"');
 
   return {
-    edition: client.edition,
-    persistedCount: persisted.length,
+    editionIsManifest: client.edition === client.manifest && typeof client.edition === "object",
+    editionId: client.editionId,
+    persistedLogCount: persisted.length,
     sqlPersisted,
     loadedSummary: loaded.comparison.summary,
     cmpSummary: cmp.summary,
     joined,
+    peerNote: peerNoteSql.rows[0][0],
+    peerReviewers: peerReviewersSql.rows.map((r) => r[0]),
     exportedFormat: exported.format,
     exportedBaseEdition: exported.base_edition,
     exportedCount: exported.reviews.length,
@@ -565,7 +641,8 @@ const { chromium } = require(process.env.PLAYWRIGHT);
     const context = await browser.newContext();
     const page = await context.newPage();
     const errors = [];
-    page.on("pageerror", (e) => errors.push(String(e)));
+    page.on("pageerror", (e) => { errors.push(String(e)); console.error("PAGEERROR:", e); });
+    page.on("console", (msg) => { if (msg.type() === "error") console.error("CONSOLE:", msg.text()); });
 
     await page.goto(process.env.URL);
     await page.waitForFunction(() => window.__ready === true, null, { timeout: 30000 });
@@ -584,6 +661,46 @@ const { chromium } = require(process.env.PLAYWRIGHT);
   }
 })().catch((err) => { console.error(err); process.exit(1); });
 """
+
+
+def _assert_e2e_results(p1: dict, p2: dict, expected_edition: str) -> None:
+    assert p1["kind"] == "published"
+    assert p1["localDrafts"] is True
+    assert p1["indexExportsPatch"] is True
+    assert p1["roEditionIsManifest"] is True and p1["roEditionId"] == expected_edition
+    assert p1["editionIsManifest"] is True and p1["editionId"] == expected_edition
+    assert len(p1["refs"]) == 3
+    assert p1["r1"]["local"] is True and p1["r1"]["review_id"] == 2
+    assert p1["r2"]["local"] is True and p1["r2"]["review_id"] == 3
+    assert p1["draftLogCount"] == 3
+    assert "\x00" in p1["trickyNote"] and "DROP TABLE" in p1["trickyNote"]
+    # draft_reviews collapses the updated refs[0] review to 1 row and preserves NUL + quotes + SQLi text verbatim
+    assert p1["sqlDrafts"]["rows"] == [
+        ["found", p1["refs"][0], "ok", "vendor", p1["trickyNote"], "alice"],
+        ["found", p1["refs"][1], "wrong", "vendor", "wrong vendor", "alice"],
+    ]
+    assert p1["bobHash"].startswith("#patch=")
+
+    # Phase 2: full reload proved IndexedDB persisted drafts and DuckDB-WASM registered draft_reviews + peer_reviews
+    assert p2["editionIsManifest"] is True and p2["editionId"] == expected_edition
+    assert p2["persistedLogCount"] == 3
+    assert p2["sqlPersisted"]["rows"] == [
+        [p1["refs"][0], "ok", "alice", p1["trickyNote"]],
+        [p1["refs"][1], "wrong", "alice", "wrong vendor"],
+    ]
+    assert p2["loadedSummary"] == {"agree": 1, "disagree": 1, "only_mine": 0, "only_theirs": 1, "total": 3}
+    assert p2["cmpSummary"] == p2["loadedSummary"]
+    assert p2["joined"]["rows"] == [
+        [1, "ok", "ok", "agree"],
+        [2, "wrong", "ok", "disagree"],
+        [3, None, "unsure", "only_theirs"],
+    ]
+    assert "\x00" in p2["peerNote"] and p2["peerNote"] == p1["bobNote"]
+    assert p2["peerReviewers"] == ["bob", "carol"]
+    assert p2["exportedFormat"] == "laceleaf-patch@1"
+    assert p2["exportedBaseEdition"] == expected_edition
+    assert p2["exportedCount"] == 2
+    assert p2["afterClearCount"] == 0
 
 
 @needs_browser
@@ -635,38 +752,4 @@ def test_published_client_drafts_browser_e2e(tmp_path: Path) -> None:
         payload = json.loads(proc.stdout.strip().splitlines()[-1])
 
     assert payload["errors"] == [], payload["errors"]
-    p1 = payload["phase1"]
-    p2 = payload["phase2"]
-
-    assert p1["kind"] == "published"
-    assert p1["localDrafts"] is True
-    assert p1["indexExportsPatch"] is True
-    assert p1["edition"] == expected_edition
-    assert len(p1["refs"]) == 3
-    assert p1["r1"]["local"] is True and p1["r1"]["review_id"] == 1
-    assert p1["r2"]["local"] is True and p1["r2"]["review_id"] == 2
-    assert p1["draftCount"] == 2
-    assert p1["sqlDrafts"]["rows"] == [
-        ["found", p1["refs"][0], "ok", "vendor", "confirmed Flock", "alice"],
-        ["found", p1["refs"][1], "wrong", "vendor", "wrong vendor", "alice"],
-    ]
-    assert p1["bobHash"].startswith("#patch=")
-
-    # Phase 2: full reload proved IndexedDB persisted both reviews and DuckDB-WASM registered draft_reviews + peer_reviews
-    assert p2["edition"] == expected_edition
-    assert p2["persistedCount"] == 2
-    assert p2["sqlPersisted"]["rows"] == [
-        [p1["refs"][0], "ok", "alice", "confirmed Flock"],
-        [p1["refs"][1], "wrong", "alice", "wrong vendor"],
-    ]
-    assert p2["loadedSummary"] == {"agree": 1, "disagree": 1, "only_mine": 0, "only_theirs": 1, "total": 3}
-    assert p2["cmpSummary"] == p2["loadedSummary"]
-    assert p2["joined"]["rows"] == [
-        [1, "ok", "ok", "agree"],
-        [2, "wrong", "ok", "disagree"],
-        [3, None, "unsure", "only_theirs"],
-    ]
-    assert p2["exportedFormat"] == "laceleaf-patch@1"
-    assert p2["exportedBaseEdition"] == expected_edition
-    assert p2["exportedCount"] == 2
-    assert p2["afterClearCount"] == 0
+    _assert_e2e_results(payload["phase1"], payload["phase2"], expected_edition)

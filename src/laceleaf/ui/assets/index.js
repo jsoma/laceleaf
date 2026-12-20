@@ -84,6 +84,7 @@ export { connect, relationRef } from "./laceleaf-client.js";
 export {
   PATCH_FORMAT,
   REVIEW_VERDICTS,
+  collapseLatestReviews,
   comparePatches,
   createDraftStore,
   decodePatchUrl,
