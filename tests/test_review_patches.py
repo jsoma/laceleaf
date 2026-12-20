@@ -235,10 +235,19 @@ def test_a_unit_review_whose_results_changed_since_needs_a_recheck_as_if_made_he
     assert mine.sql("SELECT count(*) FROM reviews").fetchone()[0] == before
 
 
-def test_edits_to_tables_this_bucket_lacks_are_reported_not_fatal(tmp_path):
+def test_an_edit_to_a_table_this_bucket_lacks_creates_it_as_a_live_save_would(tmp_path):
     b = _bucket(tmp_path / "b.bucket")
-    result = b.apply_patch(_patch([_edit([{"id": "p1", "name": "Ann"}], expected=[("p1", None)])]))
-    assert result["applied"] == 0 and [u["table"] for u in result["unmatched"]] == ["people"]
+    patch = _patch([_edit([{"id": "p1", "name": "Ann"}], expected=[("p1", None)])])
+    assert b.apply_patch(patch, dry_run=True)["applied"] == 1 and "people" not in b.names()
+    assert b.apply_patch(patch) == {"applied": 1, "skipped": 0, "unmatched": [], "conflicts": []}
+    assert b.sql("SELECT id, name FROM people").fetchall() == [("p1", "Ann")]
+    assert b.apply_patch(patch)["skipped"] == 1
+
+
+def test_an_edit_to_a_relation_that_is_not_a_keyed_table_is_reported_not_fatal(tmp_path):
+    b = _bucket(tmp_path / "b.bucket")
+    result = b.apply_patch(_patch([_edit([{"id": "p1", "name": "Ann"}], expected=[("p1", None)], table="ex")]))
+    assert result["applied"] == 0 and [u["table"] for u in result["unmatched"]] == ["ex"]
 
 
 @pytest.mark.parametrize("edit", [
@@ -254,3 +263,31 @@ def test_a_malformed_edit_refuses_the_whole_patch_before_writing(tmp_path, edit)
         b.apply_patch(_patch([_edit([{"id": "p1", "name": "X"}], expected=[("p1", None)]), edit]))
     assert e.value.code == "invalid_argument"
     assert b.sql("SELECT name FROM people WHERE id = 'p1'").fetchone() == ("Ann",)
+
+
+def _names(found):
+    def names(row):
+        return [{"name": n} for n in found] if row["id"] == 3 else [{"name": w} for w in row["t"].split()]
+    names.__name__ = "names_" + "_".join(found or ["none"])
+    return names
+
+
+def test_a_stale_imported_unit_review_checks_previews_against_what_the_reviewer_saw(tmp_path):
+    alice = laceleaf.open(tmp_path / "alice.bucket", create=True)
+    alice.add_table("src", [{"id": 3, "t": ""}], key="id")
+    alice.run(_names([]), over="src", into="ex", columns={"name": str})
+    alice.review("ex", "src:1.0", "correct", reviewer="alice")
+    patch = alice.export_reviews()
+
+    mine = laceleaf.open(tmp_path / "mine.bucket", create=True)
+    mine.add_table("src", [{"id": 3, "t": ""}], key="id")
+    mine.run(_names([]), over="src", into="ex", columns={"name": str})
+    mine.review("ex", "src:1.0", "correct", reviewer="soma")
+    mine.run(_names(["Ann", "Bob"]), over="src", into="ex", columns={"name": str})
+    assert mine.apply_patch(patch)["applied"] == 1
+    mine.run(_names([]), over="src", into="ex", columns={"name": str})
+    assert {m for _, m in mine.sql("SELECT reviewer, match FROM ex_reviews").fetchall()} <= {"current", "carried"}
+
+    for found, now in (([], "same"), (["Ann", "Bob"], "changed")):
+        checked = mine.check_reviews("ex", laceleaf.tool(columns={"name": str})(_names(found)), over="src")
+        assert {c["reviewer"]: c["now"] for c in checked} == {"alice": now, "soma": now}
