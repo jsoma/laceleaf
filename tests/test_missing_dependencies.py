@@ -109,7 +109,7 @@ CASES = [
     ("onnxruntime", _rapidocr, "laceleaf[ocr]"),
     ("faster_whisper", _whisper, "laceleaf[audio]"),
     ("selectolax.lexbor", _html, "laceleaf[html]"),
-    ("usearch.index", _usearch, "laceleaf[ann]"),
+    ("usearch.index", _usearch, "reinstall laceleaf"),
 ]
 IDS = [f"{mod}-{fn.__name__.strip('_')}" for mod, fn, _ in CASES]
 

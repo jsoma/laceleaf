@@ -175,7 +175,6 @@ def test_nearest_missing_usearch_and_validation(monkeypatch: pytest.MonkeyPatch)
         ann.nearest(left, right, left_key="id", right_key="id", backend="usearch")
     assert exc_dep.value.code == "missing_dependency"
     assert "usearch" in str(exc_dep.value)
-    assert "laceleaf[ann]" in str(exc_dep.value)
 
     with pytest.raises(LaceleafError) as exc_dim:
         vectors.nearest(
@@ -241,8 +240,9 @@ def test_core_has_no_litellm_or_usearch_imports_and_pyproject_optional_extras() 
     pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
     core_deps = {dep.split(">=")[0].split("<")[0].strip() for dep in pyproject["project"]["dependencies"]}
     assert core_deps == {
-        "charset-normalizer", "duckdb", "filelock", "numpy", "pillow", "pyarrow", "pydantic", "pypdfium2", "tantivy"
+        "charset-normalizer", "duckdb", "filelock", "numpy", "pillow", "pyarrow", "pydantic", "pypdfium2", "tantivy",
+        "usearch",
     }
     extras = pyproject["project"]["optional-dependencies"]
-    assert set(extras) == {"s3", "media", "audio", "ocr", "llm", "html", "e5", "ann", "geocode", "all"}
+    assert set(extras) == {"s3", "media", "audio", "ocr", "llm", "html", "e5", "geocode", "all"}
     assert set(extras["all"]) == {dep for name, deps in extras.items() if name != "all" for dep in deps}

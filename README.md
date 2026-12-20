@@ -17,7 +17,6 @@ pip install -e ".[all]"          # every extra below
 | `llm` | `litellm`, `jinja2` | LLM extraction (`laceleaf_tools.extract`, `find_mentions`), cluster labels, remote embeddings |
 | `html` | `selectolax` | web pages: visible text and charset detection (`laceleaf_tools.html_text`, `parse_html`, `html_links`) |
 | `e5` | `onnxruntime`, `tokenizers`, `huggingface-hub` | local multilingual embeddings (`embed(engine="e5_small")`) |
-| `ann` | `usearch` | approximate nearest-neighbor vector search |
 | `audio` | `av`, `faster-whisper` | transcription (`laceleaf_tools.transcribe_audio`) |
 | `media` | `av` | audio and video clips, `laceleaf_tools.video_frames` |
 | `s3` | `boto3` | publishing and opening buckets on `s3://` |

@@ -18,6 +18,7 @@ dependencies = [
     "pydantic>=2.11",
     "pypdfium2>=4.30",
     "tantivy>=0.27",
+    "usearch>=2.12",
 ]
 
 [project.optional-dependencies]
@@ -45,7 +46,6 @@ e5 = [
     "onnxruntime>=1.17",
     "tokenizers>=0.15",
 ]
-ann = ["usearch>=2.12"]
 all = [
     "geopy==2.5.0",
     "av>=14,<19",  # faster-whisper 1.2 uses av.open(metadata_errors=...).
@@ -59,7 +59,6 @@ all = [
     "rapidocr>=2.0",
     "selectolax>=0.3.28",
     "tokenizers>=0.15",
-    "usearch>=2.12",
 ]
 
 [dependency-groups]

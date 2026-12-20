@@ -51,7 +51,7 @@ def _search_usearch(
     UsearchIndex = import_optional(
         "usearch.index",
         "usearch is required for ANN vector search above exact_pair_limit. "
-        "Install it with python -m pip install 'laceleaf[ann]', or pass backend='numpy' to force exact scan.",
+        "It is a laceleaf dependency, so reinstall laceleaf, or pass backend='numpy' to force exact scan.",
     ).Index
     dim = int(right_mat.shape[1])
     top_k = min(cfg.k, len(right_keys))
