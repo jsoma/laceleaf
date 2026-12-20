@@ -26,7 +26,21 @@ from uuid import uuid4
 from ..errors import LaceleafError
 from .catalog import RelationDescriptor, SnapshotInfo, StoredMeta, freeze_json
 
+_FORMAT_VERSION = 2
+_DESCRIPTOR_FIELDS = frozenset(f.name for f in fields(RelationDescriptor))
 _SNAPSHOT_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+
+
+def _check_user_version(db: sqlite3.Connection, root: Path) -> int:
+    uv = int(db.execute("PRAGMA user_version").fetchone()[0])
+    if uv > _FORMAT_VERSION:
+        raise LaceleafError(
+            "unsupported_version",
+            f"bucket {root} uses catalog format version {uv}, newer than supported version {_FORMAT_VERSION}; upgrade laceleaf",
+        )
+    return uv
+
+
 _CREATE_PRIORITY_QUEUE_SQL = """
     CREATE TABLE IF NOT EXISTS priority_queue (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -226,8 +240,9 @@ def _stored(db: sqlite3.Connection, data: dict[str, Any]) -> RelationDescriptor:
 
 
 def _descriptor(data: dict[str, Any]) -> RelationDescriptor:
+    known = {k: v for k, v in data.items() if k in _DESCRIPTOR_FIELDS}
     return RelationDescriptor(**{
-        **data,
+        **known,
         "schema": tuple(tuple(col) for col in data["schema"]),
         **{key: tuple(data[key]) for key in ("parts", "dependencies", "keys", "cite_columns")},
         "meta": data.get("meta") or {},
@@ -404,15 +419,19 @@ class SQLiteCatalog:
         self._ro_finalizer = weakref.finalize(self, _close_ro_conn, self._ro_box, self._ro_lock)
         self._head_cache: tuple[int, Mapping[str, RelationDescriptor], tuple[str, ...], str] | None = None
         if read_only:
+            if (self.root / "catalog.sqlite3").exists():
+                db = self._connect_ro()
+                with self._ro_lock:
+                    self._ro_box[0] = db
             return
         self.root.mkdir(parents=True, exist_ok=True)
         self.pins.mkdir(exist_ok=True)
         (self.root / "reader.lock").touch(exist_ok=True)
         with closing(self._connect()) as db:
+            uv = _check_user_version(db, self.root)
             db.execute("PRAGMA journal_mode=WAL")
-            uv = db.execute("PRAGMA user_version").fetchone()[0]
             if uv == 0:
-                db.executescript("""
+                db.executescript(f"""
                     BEGIN IMMEDIATE;
                     CREATE TABLE IF NOT EXISTS head (revision INTEGER NOT NULL);
                     INSERT INTO head SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM head);
@@ -432,7 +451,7 @@ class SQLiteCatalog:
                         request_id TEXT NOT NULL DEFAULT '',
                         UNIQUE(layer, unit_ref, request_id)
                     );
-                    PRAGMA user_version=2;
+                    PRAGMA user_version={_FORMAT_VERSION};
                     COMMIT;
                 """)
 
@@ -459,25 +478,36 @@ class SQLiteCatalog:
                 timeout=30,
                 check_same_thread=False,
             )
+            _check_user_version(db, self.root)
             db.execute("SELECT revision FROM head").fetchone()
             return db
         except sqlite3.OperationalError:
             if db is not None:
                 db.close()
-            wal_path = self.root / "catalog.sqlite3-wal"
-            if wal_path.exists() and wal_path.stat().st_size > 0:
-                raise LaceleafError(
-                    "read_only",
-                    f"cannot safely read uncheckpointed WAL catalog in read-only directory {self.root}",
-                ) from None
-            # Only use immutable=1 when no nonempty WAL exists, so the main DB file holds the complete catalog.
-            return sqlite3.connect(
-                f"file:{encoded}?mode=ro&immutable=1",
-                uri=True,
-                isolation_level=None,
-                timeout=30,
-                check_same_thread=False,
-            )
+        except BaseException:
+            if db is not None:
+                db.close()
+            raise
+        wal_path = self.root / "catalog.sqlite3-wal"
+        if wal_path.exists() and wal_path.stat().st_size > 0:
+            raise LaceleafError(
+                "read_only",
+                f"cannot safely read uncheckpointed WAL catalog in read-only directory {self.root}",
+            ) from None
+        # Only use immutable=1 when no nonempty WAL exists, so the main DB file holds the complete catalog.
+        imm = sqlite3.connect(
+            f"file:{encoded}?mode=ro&immutable=1",
+            uri=True,
+            isolation_level=None,
+            timeout=30,
+            check_same_thread=False,
+        )
+        try:
+            _check_user_version(imm, self.root)
+        except BaseException:
+            imm.close()
+            raise
+        return imm
 
     def _open_read(self) -> sqlite3.Connection:
         if self.read_only:
@@ -488,7 +518,12 @@ class SQLiteCatalog:
             timeout=30,
             check_same_thread=False,
         )
-        db.execute("PRAGMA query_only=ON")
+        try:
+            _check_user_version(db, self.root)
+            db.execute("PRAGMA query_only=ON")
+        except BaseException:
+            db.close()
+            raise
         return db
 
     @contextmanager

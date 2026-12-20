@@ -590,14 +590,26 @@ def _build_registered_citation(
 ) -> tuple[Citation, bool]:
     desc, unit_rec, parsed_page = found
     is_files = desc.policy == "files"
-    loc, _ = plugins.deserialize_location(
-        str(rec_dict["kind"]),
+    kind = str(rec_dict["kind"])
+    loc, status = plugins.deserialize_location(
+        kind,
         int(rec_dict.get("version") or 1),
         str(rec_dict["location_json"] or "{}"),
         unit=unit_rec,
         is_files=is_files,
     )
     if loc is None:
+        spec = plugins.location_spec_for_kind(kind)
+        if spec is not None and not spec.builtin:
+            if status == "bounds_failed":
+                raise LaceleafError(
+                    "citation_mismatch",
+                    f"{ref_str!r} location failed bounds check against current source",
+                )
+            raise LaceleafError(
+                "citation_mismatch",
+                f"{ref_str!r} location payload is invalid for plugin {kind!r}",
+            )
         raise LaceleafError("gone", f"{ref_str!r} location is no longer valid")
     blob_path = str(core.root / "blobs" / str(unit_rec["blob"])) if is_files and unit_rec.get("blob") else None
     text_val: str | Callable[[], str] | None = None

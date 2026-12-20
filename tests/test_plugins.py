@@ -272,3 +272,219 @@ def test_plugin_part_reuse_tracks_enumerated_data(b, tmp_path, ref_only, previou
         assert b.plan(tool, over=after, into="reported").to_run == 0
     finally:
         laceleaf.unregister_unit_adapter("demo")
+
+
+def _assert_opaque_raster_v2(
+    cite: laceleaf.Citation,
+    expected_ref: str,
+    expected_bytes: bytes,
+) -> None:
+    assert isinstance(cite.location, laceleaf.OpaqueLocation)
+    assert cite.location.kind == "raster_region"
+    assert cite.location.version == 2
+    assert cite.location.payload == {"band": "nir", "x": 30, "y": 40}
+    assert cite.ref == expected_ref
+    assert cite.found_in == "tile.png"
+    assert cite.label == "patch_v2"
+    assert cite.meta == {"schema": "v2"}
+    assert cite.path is not None
+    assert Path(cite.path).read_bytes() == expected_bytes
+
+
+def test_plugin_location_version_downgrade_opaque_and_multiversion_upgrade(tmp_path: Path) -> None:
+    """Newer-version plugin citations degrade to OpaqueLocation under v1-only plugins and decode under v1+v2 plugins."""
+
+    @dataclass(frozen=True, slots=True)
+    class RasterRegionV1:
+        x: int
+        y: int
+        kind = "raster_region"
+        version = 1
+
+        def to_record(self) -> dict[str, Any]:
+            return {"x": self.x, "y": self.y}
+
+        @classmethod
+        def from_record(cls, data: dict[str, Any], version: int = 1) -> "RasterRegionV1":
+            if version != 1:
+                raise ValueError(f"v1 plugin cannot decode version {version}")
+            return cls(int(data["x"]), int(data["y"]))
+
+    @dataclass(frozen=True, slots=True)
+    class RasterRegionV2:
+        x: int
+        y: int
+        band: str = "rgb"
+        kind = "raster_region"
+        version = 2
+        versions = (1, 2)
+
+        def to_record(self) -> dict[str, Any]:
+            return {"x": self.x, "y": self.y, "band": self.band}
+
+        @classmethod
+        def from_record(cls, data: dict[str, Any], version: int = 2) -> "RasterRegionV2":
+            if version == 1:
+                return cls(int(data["x"]), int(data["y"]), band="legacy")
+            if version == 2:
+                return cls(int(data["x"]), int(data["y"]), band=str(data["band"]))
+            raise ValueError(f"unsupported version {version}")
+
+    # Minimal valid 1x1 PNG bytes so the file is ingested as an image file
+    img_bytes = (
+        b"\x89PNG\r\n\x1a\n"
+        b"\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde"
+        b"\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0"
+        b"\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    img_path = tmp_path / "tile.png"
+    img_path.write_bytes(img_bytes)
+    bucket_path = tmp_path / "raster.bucket"
+
+    try:
+        with laceleaf.open(bucket_path, create=True) as b:
+            b.add_files("rasters", [img_path])
+            file_ref = b.sql("SELECT unit_ref FROM rasters").fetchone()[0]
+
+            # Write a v1 citation with v1 plugin
+            laceleaf.register_location(RasterRegionV1)
+            c_v1 = b.cite(
+                file_ref,
+                quote="old patch",
+                location=RasterRegionV1(10, 20),
+                label="patch_v1",
+                meta={"schema": "v1"},
+            )
+            b.add_table("cites_v1", [{"id": 1, "cite": c_v1}], key="id", types={"cite": laceleaf.Citation})
+
+            # Upgrade to v2 plugin and write a v2 citation
+            laceleaf.register_location(RasterRegionV2)
+            c_v2 = b.cite(
+                file_ref,
+                quote="nir patch",
+                location=RasterRegionV2(30, 40, band="nir"),
+                label="patch_v2",
+                meta={"schema": "v2"},
+            )
+            b.add_table("cites_v2", [{"id": 1, "cite": c_v2}], key="id", types={"cite": laceleaf.Citation})
+
+            # 1. Read with NO plugin registered -> OpaqueLocation, original file still readable
+            laceleaf.unregister_location("raster_region")
+            _assert_opaque_raster_v2(b.read(c_v2.ref), c_v2.ref, img_bytes)
+
+            # 2. Register v1-only plugin (whose from_record rejects v2) -> v2 STILL degrades to OpaqueLocation
+            laceleaf.register_location(RasterRegionV1)
+            assert b.read(c_v1.ref).location == RasterRegionV1(10, 20)
+            _assert_opaque_raster_v2(b.read(c_v2.ref), c_v2.ref, img_bytes)
+
+            # 3. Register v2 plugin declaring versions=(1, 2) -> decodes BOTH v1 and v2 cleanly
+            laceleaf.register_location(RasterRegionV2)
+            assert b.read(c_v1.ref).location == RasterRegionV2(10, 20, band="legacy")
+            assert b.read(c_v2.ref).location == RasterRegionV2(30, 40, band="nir")
+    finally:
+        laceleaf.unregister_location("raster_region")
+
+
+def test_plugin_bounds_check_failure_raises_citation_mismatch_not_gone(b) -> None:
+    """Plugin `readable_against` failure raises `citation_mismatch`, distinct from `gone` on deleted source."""
+    allow_read = True
+
+    @dataclass(frozen=True, slots=True)
+    class BoundedLoc:
+        slot: int
+        kind = "bounded_plugin_loc"
+        version = 1
+
+        def to_record(self) -> dict[str, Any]:
+            return {"slot": self.slot}
+
+        @classmethod
+        def from_record(cls, data: dict[str, Any], version: int = 1) -> "BoundedLoc":
+            return cls(int(data["slot"]))
+
+    laceleaf.register_location(
+        BoundedLoc,
+        readable_against=lambda loc, unit, is_files: allow_read and (not is_files) and loc.slot < int(unit["limit"]),
+    )
+    try:
+        b.add_table("items", [{"id": "a", "limit": 5}], key="id")
+        uref = b.sql("SELECT unit_ref FROM items").fetchone()[0]
+        cite = b.cite(uref, quote="slot 2", location=BoundedLoc(2))
+        b.add_table("refs", [{"id": 1, "cite": cite}], key="id", types={"cite": laceleaf.Citation})
+
+        assert b.read(cite.ref).location == BoundedLoc(2)
+
+        # Bounds check now returns False while source row is still live -> citation_mismatch
+        allow_read = False
+        with pytest.raises(laceleaf.LaceleafError) as exc_bounds:
+            b.read(cite.ref)
+        assert exc_bounds.value.code == "citation_mismatch"
+
+        # Bounds check raising an exception also yields citation_mismatch
+        def _boom(_loc: Any, _unit: Any, _is_files: bool) -> bool:
+            raise RuntimeError("bounds exploded")
+
+        laceleaf.register_location(BoundedLoc, readable_against=_boom)
+        with pytest.raises(laceleaf.LaceleafError) as exc_boom:
+            b.read(cite.ref)
+        assert exc_boom.value.code == "citation_mismatch"
+
+        # Deleting the target source row still raises gone (not citation_mismatch)
+        allow_read = True
+        laceleaf.register_location(
+            BoundedLoc,
+            readable_against=lambda loc, unit, is_files: (not is_files) and loc.slot < int(unit["limit"]),
+        )
+        b.delete_rows("items", keys=["a"])
+        with pytest.raises(laceleaf.LaceleafError) as exc_gone:
+            b.read(cite.ref)
+        assert exc_gone.value.code == "gone"
+    finally:
+        laceleaf.unregister_location("bounded_plugin_loc")
+
+
+def test_register_location_rejects_invalid_versions() -> None:
+    @dataclass(frozen=True, slots=True)
+    class VersionedLoc:
+        v: int
+        kind = "bad_versions_loc"
+        version = 2
+
+        def to_record(self) -> dict[str, Any]:
+            return {"v": self.v}
+
+        @classmethod
+        def from_record(cls, data: dict[str, Any], version: int = 2) -> "VersionedLoc":
+            return cls(int(data["v"]))
+
+    bad_cases: list[Any] = [
+        [],
+        (),
+        "2",
+        b"2",
+        {2},
+        2,
+        [0, 2],
+        [-1, 2],
+        [True, 2],
+        [2.0],
+        ["2"],
+        [None, 2],
+        [1, 3],  # missing resolved version=2
+    ]
+    try:
+        for bad in bad_cases:
+            with pytest.raises(laceleaf.LaceleafError) as exc:
+                laceleaf.register_location(VersionedLoc, versions=bad)
+            assert exc.value.code == "invalid_argument", f"expected invalid_argument for versions={bad!r}"
+
+        # Also validate class-level `versions` attribute
+        @dataclass(frozen=True, slots=True)
+        class BadAttrLoc(VersionedLoc):
+            versions = (1,)
+
+        with pytest.raises(laceleaf.LaceleafError) as exc_attr:
+            laceleaf.register_location(BadAttrLoc)
+        assert exc_attr.value.code == "invalid_argument"
+    finally:
+        laceleaf.unregister_location("bad_versions_loc")

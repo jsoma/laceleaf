@@ -4,9 +4,9 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from ..errors import LaceleafError
 
@@ -34,6 +34,11 @@ class LocationSpec:
     from_record: Callable[[Mapping[str, Any], int], Any]
     readable_against: Callable[[Any, Mapping[str, Any], bool], bool] | None = None
     builtin: bool = False
+    supported_versions: frozenset[int] = field(default=frozenset())
+
+    def __post_init__(self) -> None:
+        if not self.supported_versions:
+            object.__setattr__(self, "supported_versions", frozenset((self.version,)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,6 +98,7 @@ def register_location(
     *,
     kind: str | None = None,
     version: int | None = None,
+    versions: Sequence[int] | None = None,
     to_record: Callable[[Any], Mapping[str, Any]] | None = None,
     from_record: Callable[[Mapping[str, Any], int], Any] | None = None,
     readable_against: Callable[[Any, Mapping[str, Any], bool], bool] | None = None,
@@ -104,6 +110,23 @@ def register_location(
     raw_version = version if version is not None else getattr(cls, "version", 1)
     if type(raw_version) is not int or raw_version < 1:
         raise LaceleafError("invalid_argument", f"location version must be a positive integer, not {raw_version!r}")
+    raw_versions = versions if versions is not None else getattr(cls, "versions", None)
+    if raw_versions is None:
+        resolved_versions = frozenset((raw_version,))
+    else:
+        if isinstance(raw_versions, (str, bytes, bytearray)) or not isinstance(raw_versions, Sequence) or not raw_versions:
+            raise LaceleafError("invalid_argument", "location versions must be a non-empty sequence of positive integers")
+        for v in raw_versions:
+            if type(v) is not int or v < 1:
+                raise LaceleafError(
+                    "invalid_argument", f"location versions must contain positive integers, not {v!r}"
+                )
+        resolved_versions = frozenset(raw_versions)
+        if raw_version not in resolved_versions:
+            raise LaceleafError(
+                "invalid_argument",
+                f"location version {raw_version} must be included in versions {sorted(resolved_versions)}",
+            )
     resolved_to = to_record or getattr(cls, "to_record", None)
     resolved_from = from_record or getattr(cls, "from_record", None)
     resolved_check = readable_against if readable_against is not None else getattr(cls, "readable_against", None)
@@ -113,7 +136,17 @@ def register_location(
         raise LaceleafError("invalid_argument", f"location {resolved_kind!r} must provide callable from_record")
     if resolved_check is not None and not callable(resolved_check):
         raise LaceleafError("invalid_argument", f"location {resolved_kind!r} readable_against must be callable")
-    _register_spec(LocationSpec(resolved_kind, cls, raw_version, resolved_to, resolved_from, resolved_check))
+    _register_spec(
+        LocationSpec(
+            resolved_kind,
+            cls,
+            raw_version,
+            resolved_to,
+            resolved_from,
+            resolved_check,
+            supported_versions=resolved_versions,
+        )
+    )
 
 
 def _register_spec(spec: LocationSpec) -> None:
@@ -180,16 +213,20 @@ def _decode_registered_location(
     version: int,
     unit: Mapping[str, Any],
     is_files: bool,
-) -> Any | None:
+) -> tuple[Any | None, Literal["registered", "invalid_payload", "bounds_failed"]]:
     try:
         loc = spec.from_record(data, version)
         if not isinstance(loc, spec.cls):
-            return None
-        if spec.readable_against is not None and not spec.readable_against(loc, unit, is_files):
-            return None
-        return loc
+            return None, "invalid_payload"
     except Exception:
-        return None
+        return None, "invalid_payload"
+    if spec.readable_against is not None:
+        try:
+            if not spec.readable_against(loc, unit, is_files):
+                return None, "bounds_failed"
+        except Exception:
+            return None, "bounds_failed"
+    return loc, "registered"
 
 
 def deserialize_location(
@@ -199,23 +236,26 @@ def deserialize_location(
     *,
     unit: Mapping[str, Any],
     is_files: bool,
-) -> tuple[Any | None, bool]:
+) -> tuple[Any | None, Literal["registered", "opaque", "invalid_payload", "bounds_failed"]]:
     """Deserialize a stored location record.
 
-    Returns `(location_or_None, is_registered_kind)`:
-    - Registered kind: validates via `from_record` and optional `readable_against`; returns `(None, True)` if invalid.
-    - Unregistered kind: returns `(OpaqueLocation(kind, version, data), False)` so buckets stay readable.
+    Returns `(location_or_None, status)`:
+    - Unregistered kind or unsupported version: returns `(OpaqueLocation(kind, version, data), "opaque")`
+      so buckets stay readable across plugin upgrades and downgrades.
+    - Registered kind with supported version: validates via `from_record` (`"invalid_payload"` on error)
+      and optional `readable_against` (`"bounds_failed"` on False/error); returns `(loc, "registered")` on success.
     """
     try:
+        ver = int(version)
         data = json.loads(payload_json)
     except (TypeError, ValueError):
-        return None, False
+        return None, "invalid_payload"
     if not isinstance(data, dict):
-        return None, False
+        return None, "invalid_payload"
     spec = location_spec_for_kind(kind)
-    if spec is None:
-        return OpaqueLocation(kind=kind, version=int(version), payload=data), False
-    return _decode_registered_location(spec, data, int(version), unit, is_files), True
+    if spec is None or ver not in spec.supported_versions:
+        return OpaqueLocation(kind=kind, version=ver, payload=data), "opaque"
+    return _decode_registered_location(spec, data, ver, unit, is_files)
 
 
 def register_unit_adapter(
