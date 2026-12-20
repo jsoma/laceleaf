@@ -12,7 +12,7 @@ import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
-from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import replace
 from itertools import groupby
 from pathlib import Path
@@ -242,6 +242,42 @@ def _split_unit_refs(
         extra_schema = {k: v for k, v in extra_schema.items() if k != "unit_ref"}
     return rows, row_ids, extra_schema
 
+
+class _TablePlan:
+    """Plan one plain table against pinned parts without reserving any IDs yet."""
+
+    def __init__(self, catalog: Catalog, rev: Revision, name: str):
+        self.catalog = catalog
+        self.name = name
+        self.revision = rev.revision
+        self.relations = dict(rev.relations)
+        self.previous = rev.relations.get(name)
+        self.ids: dict[str, range] = {}
+
+    def set_relation(self, descriptor: RelationDescriptor) -> None:
+        assert descriptor.name == self.name
+        self.relations[self.name] = descriptor
+
+    def allocate_ids(self, counter: str, count: int) -> range:
+        if counter not in self.ids:
+            start = self.catalog.counter_top(counter) + 1
+            self.ids[counter] = range(start, start)
+        prior = self.ids[counter]
+        self.ids[counter] = range(prior.start, prior.stop + count)
+        return range(prior.stop, prior.stop + count)
+
+    def confirm(self, tx: Transaction) -> None:
+        # Another table can commit while we stream. Check just our inputs,
+        # including counters (which survive a drop or snapshot restore).
+        if tx.relations.get(self.name) != self.previous or any(
+            tx.allocate_ids(k, len(ids)) != ids for k, ids in self.ids.items()
+        ):
+            raise LaceleafError("bucket_busy", f"{self.name!r} changed during import; retry the write")
+        _check_case_collision(tx.relations, self.name)
+        check_evidence_name_collisions(tx.relations, self.name, has_cite_cols=False)
+        tx.set_relation(self.relations[self.name])
+
+
 class Core:
     """Unified relation engine implementing files, keyed, derived, and view policies over `Catalog`."""
 
@@ -443,11 +479,41 @@ class Core:
         return _citations.stream_citations(self, target, limit=limit, params=params)
 
     @contextmanager
-    def _keyless_writer(self, name: str, tx: Transaction) -> Iterator[Callable[[pa.Table], str]]:
-        previous = tx.relations.get(name)
-        with self._part_writer(name) as append:
-            yield append
-        # A new part is readable only once the last row group and footer are on disk.
+    def _table_writer(self, name: str, *, batch: bool, bulk: bool, cites: bool, keyed: bool):
+        """Stage bulk imports before taking the writer lock. Citation registry
+        changes and key adoption still require the original joint transaction."""
+        with ExitStack() as stack:
+            if bulk and not cites:
+                rev = stack.enter_context(self.catalog.read())
+                old = rev.relations.get(name)
+                if old is None or (
+                    not old.cite_columns and bool(old.keys) == keyed and (not keyed or len(old.parts) < MAX_PARTS)
+                ):
+                    plan = _TablePlan(self.catalog, rev, name)
+                    live = None
+
+                    def begin() -> None:
+                        nonlocal live
+                        live = stack.enter_context(self.catalog.write())
+                        plan.confirm(live)
+
+                    with self._part_writer(name, before_promote=begin) as append:
+                        yield plan, append
+                    if live is None and plan.relations.get(name) is not old:
+                        begin()  # Empty replacement with no Parquet part.
+                    if live is not None:
+                        self._finish_import(live, name, old)
+                    return
+            if not batch:
+                yield None, None
+                return
+            tx = stack.enter_context(self.transaction())
+            previous = tx.relations.get(name)
+            with self._part_writer(name) as append:
+                yield tx, append
+            self._finish_import(tx, name, previous)
+
+    def _finish_import(self, tx: Transaction, name: str, previous: RelationDescriptor | None) -> None:
         current = tx.relations[name]
         if len(current.parts) > MAX_PARTS:
             parts = self._append_run_part(name, current.parts[:-1], current.parts[-1])
@@ -462,7 +528,7 @@ class Core:
             refresh_dependent_view_schemas(self, tx, name)
 
     @contextmanager
-    def _part_writer(self, rel_name: str) -> Iterator[Callable[[pa.Table], str]]:
+    def _part_writer(self, rel_name: str, *, before_promote: Callable[[], None] | None = None) -> Iterator[Callable[[pa.Table], str]]:
         """Stream row groups to one immutable part. Publish before committing the catalog."""
         self.stage_dir.mkdir(parents=True, exist_ok=True)
         staged = self.stage_dir / f"stage-{uuid.uuid4().hex}.parquet"
@@ -486,6 +552,8 @@ class Core:
                 return
             with staged.open("rb") as fh:
                 os.fsync(fh.fileno())
+            if before_promote is not None:
+                before_promote()
             rel_dir = self.data_dir / rel_name
             rel_dir.mkdir(parents=True, exist_ok=True)
             os.replace(staged, self.data_dir / rel_path)

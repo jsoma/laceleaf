@@ -151,6 +151,10 @@ class Catalog(Protocol):
         """Start from current state, serialize the edit, commit on success and abort on error."""
         ...
 
+    def counter_top(self, counter: str) -> int:
+        """Tentative high-water mark. Confirm with allocate_ids before publishing."""
+        ...
+
     def head_revision(self) -> int:
         """Return the current committed catalog revision number."""
         ...

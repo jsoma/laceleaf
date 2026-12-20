@@ -405,6 +405,15 @@ def _still_pinned(path: Path) -> bool:
     return False
 
 
+def _begin_write(db: sqlite3.Connection) -> None:
+    try:
+        db.execute("BEGIN IMMEDIATE")
+    except sqlite3.OperationalError as exc:
+        if getattr(exc, "sqlite_errorcode", 0) & 255 not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise
+        raise LaceleafError("bucket_busy", "another writer holds the catalog lock; retry the write") from exc
+
+
 class SQLiteCatalog:
     def __init__(self, root: Path, *, read_only: bool = False, lock_timeout: float = 0.0) -> None:
         self.root = Path(root)
@@ -549,6 +558,11 @@ class SQLiteCatalog:
                         with suppress(Exception):
                             db.close()
 
+    def counter_top(self, counter: str) -> int:
+        with self._ro_conn() as db:
+            row = db.execute("SELECT top FROM counters WHERE name=?", (counter,)).fetchone()
+            return int(row[0]) if row else 0
+
     def head_revision(self) -> int:
         with self._ro_conn() as db:
             return int(db.execute("SELECT revision FROM head").fetchone()[0])
@@ -650,7 +664,7 @@ class SQLiteCatalog:
         if self.read_only:
             raise LaceleafError("read_only", "cannot write to a read-only bucket")
         with closing(self._connect()) as db:
-            db.execute("BEGIN IMMEDIATE")
+            _begin_write(db)
             with self._ro_lock:
                 cached = self._head_cache
             tx = _Write(db, cached_head=(cached[0], cached[1]) if cached is not None else None)
@@ -743,7 +757,7 @@ class SQLiteCatalog:
         layer_key = layer.lower()
         req = request_id or ""
         with closing(self._connect()) as db:
-            db.execute("BEGIN IMMEDIATE")
+            _begin_write(db)
             db.execute(_CREATE_PRIORITY_QUEUE_SQL)
             db.executemany(
                 "INSERT OR IGNORE INTO priority_queue (layer, unit_ref, request_id) VALUES (?, ?, ?)",
@@ -787,7 +801,7 @@ class SQLiteCatalog:
             return
         layer_key = layer.lower()
         with closing(self._connect()) as db:
-            db.execute("BEGIN IMMEDIATE")
+            _begin_write(db)
             db.execute(_CREATE_PRIORITY_QUEUE_SQL)
             if request_id is not None:
                 db.executemany(
@@ -862,7 +876,7 @@ class SQLiteCatalog:
         if self.read_only:
             raise LaceleafError("read_only", "cannot reclaim a read-only bucket")
         with closing(self._connect()) as db:
-            db.execute("BEGIN IMMEDIATE")
+            _begin_write(db)
             with (self.root / "reader.lock").open("a+b") as lock:
                 try:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

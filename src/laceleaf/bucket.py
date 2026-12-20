@@ -89,6 +89,7 @@ from .sources.files import AddSummary, FilePathsInput
 from .sources.tables import (
     ColumnTypesSpec,
     TableRowsInput,
+    _batch_size,
     _coerce_table_input,
     _coerce_value,
     _existing_point_py_types,
@@ -865,10 +866,10 @@ class Bucket:
                     target_cols.add(sequence)
                 norm_bindings = schema_mod.normalize_bindings(norm_bindings, columns=target_cols)
                 meta_extra = {"bindings": norm_bindings if norm_bindings else None}
-            with (
-                self.core.transaction() if batch else contextlib.nullcontext() as tx,
-                self.core._keyless_writer(name, tx) if tx is not None else contextlib.nullcontext() as append_part,
-            ):
+            with self.core._table_writer(
+                name, batch=batch, bulk=bool(row_dicts) and (batch or len(row_dicts) >= _batch_size(len(row_dicts[0]))),
+                cites=bool(cite_cols), keyed=bool(key_cols),
+            ) as (tx, append_part):
                 summary = self.core.write_keyed(
                     name,
                     row_dicts,
