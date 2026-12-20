@@ -10,7 +10,8 @@ default = []
 query = ["dep:duckdb"]
 
 [dependencies]
-arrow = { version = "60", default-features = false, features = ["ipc", "ffi", "prettyprint"] }
+arrow = { version = "60", default-features = false, features = ["ipc"] }
+arrow-select = "60"
 blake2 = "0.10"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 duckdb = { version = "1.20001.0", default-features = false, features = ["bundled", "parquet", "json"], optional = true }

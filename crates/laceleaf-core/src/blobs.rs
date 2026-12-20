@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
@@ -10,7 +11,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{CoreError, CoreResult};
 use crate::identity::digest;
-use crate::schema::{bump_head_rev, now_iso};
+use crate::schema::{bump_head_rev, current_head_rev, now_iso};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PutBlobResult {
@@ -46,6 +47,11 @@ pub fn sha256_bytes(bytes: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(bytes);
     hex::encode(h.finalize())
+}
+
+fn lock_conn(conn: &Mutex<Connection>) -> CoreResult<std::sync::MutexGuard<'_, Connection>> {
+    conn.lock()
+        .map_err(|_| CoreError::Internal("sqlite connection mutex poisoned".into()))
 }
 
 struct StagedBlob {
@@ -95,8 +101,9 @@ impl StagedBlob {
     }
 }
 
+/// Stage and commit a content-addressed blob. Hashing and `fsync` run outside `conn` mutex.
 pub fn put_blob(
-    conn: &mut Connection,
+    conn_mutex: &Mutex<Connection>,
     bucket_dir: &Path,
     bytes: &[u8],
     mime: Option<&str>,
@@ -106,6 +113,13 @@ pub fn put_blob(
     let sha = staged.sha.clone();
     let rel_path = staged.rel_path.clone();
 
+    let mut conn = match lock_conn(conn_mutex) {
+        Ok(c) => c,
+        Err(e) => {
+            staged.cleanup();
+            return Err(e);
+        }
+    };
     let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
         Ok(tx) => tx,
         Err(e) => {
@@ -123,9 +137,7 @@ pub fn put_blob(
             return Err(e.into());
         }
     };
-    if let Err(e) = staged.install_under_tx() {
-        return Err(e);
-    }
+    staged.install_under_tx()?;
     if !existed {
         tx.execute(
             "INSERT INTO blobs (sha256, size_bytes, mime, created_at) VALUES (?1, ?2, ?3, ?4)",
@@ -175,10 +187,13 @@ fn collect_folder_files(
 }
 
 /// Sync all regular files under `folder` into `blobs` and `files`.
-/// File bytes are hashed and written to temp files outside the SQLite lock, then renamed
-/// into place inside `BEGIN IMMEDIATE` so GC cannot race with newly-referenced blobs.
+///
+/// Every file is hashed by content (streaming SHA-256 outside `conn_mutex`) so same-size,
+/// same-mtime replacements (`cp -p`, `utime`) are never missed. Temp blob staging and `fsync`
+/// are skipped whenever the content SHA already exists on disk; new/changed blobs are renamed
+/// into place inside `BEGIN IMMEDIATE`.
 pub fn sync_folder(
-    conn: &mut Connection,
+    conn_mutex: &Mutex<Connection>,
     bucket_dir: &Path,
     folder: &Path,
 ) -> CoreResult<SyncFolderResult> {
@@ -191,8 +206,18 @@ pub fn sync_folder(
     let mut disk_files = BTreeMap::new();
     collect_folder_files(folder, folder, &mut disk_files)?;
 
-    let mut staged: Vec<(String, StagedBlob, i64, i64, String)> =
-        Vec::with_capacity(disk_files.len());
+    // Short read-only lookup of existing file hashes outside disk I/O.
+    let existing_shas: BTreeMap<String, String> = {
+        let conn = lock_conn(conn_mutex)?;
+        let mut stmt = conn.prepare("SELECT path, sha256 FROM files")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        rows.collect::<Result<BTreeMap<_, _>, _>>()?
+    };
+
+    // Always verify content SHA-256 outside `conn_mutex`; only write/fsync temp blob files
+    // when content is new or its blob file is missing on disk.
+    let mut staged: Vec<(String, Option<StagedBlob>, String, i64, i64, String)> = Vec::new();
+    let mut unchanged_paths: BTreeSet<String> = BTreeSet::new();
     for (rel_path, abs_path) in &disk_files {
         let meta = fs::metadata(abs_path)?;
         let mtime_ns = meta
@@ -202,20 +227,41 @@ pub fn sync_folder(
             .map(|d| d.as_nanos() as i64)
             .unwrap_or(0);
         let bytes = fs::read(abs_path)?;
-        let size_bytes = bytes.len() as i64;
-        let sb = StagedBlob::stage(bucket_dir, &bytes)?;
+        let actual_size = bytes.len() as i64;
+        let sha = sha256_bytes(&bytes);
+        let blob_present = blob_abs_path(bucket_dir, &sha)?.exists();
+        if existing_shas.get(rel_path).map(String::as_str) == Some(sha.as_str()) && blob_present {
+            unchanged_paths.insert(rel_path.clone());
+            continue;
+        }
+        // Always stage new/changed files so `install_under_tx` installs under `BEGIN IMMEDIATE`,
+        // preventing GC from racing against an unreferenced pre-existing blob file.
+        let sb = Some(StagedBlob::stage(bucket_dir, &bytes)?);
         let entity = digest(&[serde_json::Value::String(rel_path.clone())], 6)?;
-        let ver = &sb.sha[..12];
+        let ver = &sha[..12];
         let unit_ref = format!("files:{entity}.{ver}");
-        staged.push((rel_path.clone(), sb, size_bytes, mtime_ns, unit_ref));
+        staged.push((rel_path.clone(), sb, sha, actual_size, mtime_ns, unit_ref));
     }
 
+    let cleanup_all = |items: &[(String, Option<StagedBlob>, String, i64, i64, String)]| {
+        for (_, sb_opt, _, _, _, _) in items {
+            if let Some(sb) = sb_opt {
+                sb.cleanup();
+            }
+        }
+    };
+
+    let mut conn = match lock_conn(conn_mutex) {
+        Ok(c) => c,
+        Err(e) => {
+            cleanup_all(&staged);
+            return Err(e);
+        }
+    };
     let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
         Ok(tx) => tx,
         Err(e) => {
-            for (_, sb, _, _, _) in &staged {
-                sb.cleanup();
-            }
+            cleanup_all(&staged);
             return Err(e.into());
         }
     };
@@ -231,12 +277,13 @@ pub fn sync_folder(
     }
 
     let now = now_iso();
-    let mut seen: BTreeSet<String> = BTreeSet::new();
-    let (mut added, mut updated, mut unchanged) = (0usize, 0usize, 0usize);
+    let mut seen: BTreeSet<String> = unchanged_paths.clone();
+    let (mut added, mut updated, mut unchanged) = (0usize, 0usize, unchanged_paths.len());
 
-    for (rel_path, sb, size_bytes, mtime_ns, unit_ref) in staged {
-        let sha = sb.sha.clone();
-        sb.install_under_tx()?;
+    for (rel_path, sb_opt, sha, size_bytes, mtime_ns, unit_ref) in staged {
+        if let Some(sb) = sb_opt {
+            sb.install_under_tx()?;
+        }
         seen.insert(rel_path.clone());
         tx.execute(
             "INSERT OR IGNORE INTO blobs (sha256, size_bytes, mime, created_at) VALUES (?1, ?2, NULL, ?3)",
@@ -274,7 +321,7 @@ pub fn sync_folder(
     let rev = if added > 0 || updated > 0 || removed > 0 {
         bump_head_rev(&tx)?
     } else {
-        crate::schema::current_head_rev(&tx)?
+        current_head_rev(&tx)?
     };
     tx.commit()?;
 

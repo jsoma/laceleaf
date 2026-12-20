@@ -55,7 +55,8 @@ pub fn ledger_pending(
                 status == "ok"
                     && tv == tool_version
                     && sh == settings_hash
-                    && (prod_h == cand.input_hash || acc_h.as_deref() == Some(cand.input_hash.as_str()))
+                    && (prod_h == cand.input_hash
+                        || acc_h.as_deref() == Some(cand.input_hash.as_str()))
             }
             None => false,
         };

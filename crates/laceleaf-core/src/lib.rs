@@ -25,7 +25,9 @@ use crate::blobs::{PutBlobResult, SyncFolderResult};
 use crate::bulk::{CommitBulkRequest, CommitBulkResult, CompactBulkResult, DefineRelationRequest};
 use crate::error::{CoreError, CoreResult};
 use crate::gc::GcResult;
-use crate::ledger::{AcceptChangesEntry, AcceptChangesResult, LedgerCandidate, LedgerPendingResult};
+use crate::ledger::{
+    AcceptChangesEntry, AcceptChangesResult, LedgerCandidate, LedgerPendingResult,
+};
 use crate::lock::{GcLock, SharedGcGuard};
 use crate::mutable::{
     CitationInput, ReviewInput, WriteCitationsResult, WriteMutableRequest, WriteMutableResult,
@@ -34,7 +36,7 @@ use crate::mutable::{
 use crate::patch::{ApplyPatchResult, PatchV2};
 use crate::publish::{PublishEditionRequest, PublishEditionResult};
 use crate::schema::{configure_connection, initialize_database};
-use crate::snapshot::{read_snapshot, CatalogSnapshot};
+use crate::snapshot::{CatalogSnapshot, read_snapshot};
 
 /// Thread-safe handle to a Laceleaf Option B bucket (`project.sqlite` + Parquet parts + blobs).
 pub struct Bucket {
@@ -132,8 +134,7 @@ impl Bucket {
 
     pub fn put_blob(&self, bytes: &[u8], mime: Option<&str>) -> CoreResult<PutBlobResult> {
         self.require_rw()?;
-        let mut conn = self.lock_conn()?;
-        blobs::put_blob(&mut conn, &self.dir, bytes, mime)
+        blobs::put_blob(&self.conn, &self.dir, bytes, mime)
     }
 
     pub fn read_blob(&self, sha256: &str) -> CoreResult<Vec<u8>> {
@@ -142,8 +143,7 @@ impl Bucket {
 
     pub fn sync_folder(&self, folder: &Path) -> CoreResult<SyncFolderResult> {
         self.require_rw()?;
-        let mut conn = self.lock_conn()?;
-        blobs::sync_folder(&mut conn, &self.dir, folder)
+        blobs::sync_folder(&self.conn, &self.dir, folder)
     }
 
     pub fn define_relation(&self, req: &DefineRelationRequest) -> CoreResult<i64> {
@@ -153,15 +153,21 @@ impl Bucket {
     }
 
     pub fn commit_bulk_parquet(&self, req: &CommitBulkRequest) -> CoreResult<CommitBulkResult> {
+        self.commit_bulk_parquet_ipc(req, None)
+    }
+
+    pub fn commit_bulk_parquet_ipc(
+        &self,
+        req: &CommitBulkRequest,
+        ipc_bytes: Option<&[u8]>,
+    ) -> CoreResult<CommitBulkResult> {
         self.require_rw()?;
-        let mut conn = self.lock_conn()?;
-        bulk::commit_bulk_parquet(&mut conn, &self.dir, &self.gc_lock, req)
+        bulk::commit_bulk_parquet(&self.conn, &self.dir, &self.gc_lock, req, ipc_bytes)
     }
 
     pub fn compact_bulk(&self, relation: &str) -> CoreResult<CompactBulkResult> {
         self.require_rw()?;
-        let mut conn = self.lock_conn()?;
-        bulk::compact_bulk(&mut conn, &self.dir, &self.gc_lock, relation)
+        bulk::compact_bulk(&self.conn, &self.dir, &self.gc_lock, relation)
     }
 
     pub fn write_mutable(&self, req: &WriteMutableRequest) -> CoreResult<WriteMutableResult> {
@@ -222,8 +228,7 @@ impl Bucket {
 
     pub fn gc(&self) -> CoreResult<GcResult> {
         self.require_rw()?;
-        let mut conn = self.lock_conn()?;
-        gc::gc(&mut conn, &self.dir, &self.gc_lock)
+        gc::gc(&self.conn, &self.dir, &self.gc_lock)
     }
 }
 
@@ -232,8 +237,8 @@ mod tests {
     use super::*;
     use crate::bulk::{BulkCitationRow, BulkLedgerEntry};
     use crate::mutable::{ExpectedUnitRefPair, OverrideInput};
-    use crate::schema::{ColSpec, RelationKind, CITATIONS_BULK_RELATION};
-    use serde_json::{json, Map};
+    use crate::schema::{CITATIONS_BULK_RELATION, ColSpec, RelationKind};
+    use serde_json::{Map, json};
     use std::collections::HashMap;
 
     fn mk_labels_relation(b: &Bucket) {
@@ -242,9 +247,21 @@ mod tests {
             kind: RelationKind::Mutable,
             key_cols: vec!["page".into(), "code".into()],
             schema: vec![
-                ColSpec { name: "page".into(), col_type: "BIGINT".into(), nullable: false },
-                ColSpec { name: "code".into(), col_type: "VARCHAR".into(), nullable: false },
-                ColSpec { name: "label".into(), col_type: "VARCHAR".into(), nullable: true },
+                ColSpec {
+                    name: "page".into(),
+                    col_type: "BIGINT".into(),
+                    nullable: false,
+                },
+                ColSpec {
+                    name: "code".into(),
+                    col_type: "VARCHAR".into(),
+                    nullable: false,
+                },
+                ColSpec {
+                    name: "label".into(),
+                    col_type: "VARCHAR".into(),
+                    nullable: true,
+                },
             ],
             sql_def: None,
         })
@@ -278,7 +295,8 @@ mod tests {
         mk_labels_relation(&b);
 
         // Seed [7, "old"] so its unit_ref matches the fixture precondition (or check conflict first).
-        let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/patch_v2.json");
+        let fixture_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/patch_v2.json");
         let patch_raw = fs::read_to_string(&fixture_path).unwrap();
         let mut patch: PatchV2 = serde_json::from_str(&patch_raw).unwrap();
 
@@ -287,7 +305,12 @@ mod tests {
         assert_eq!(conflict_res.applied_rows, 0);
         assert_eq!(conflict_res.conflicts.len(), 1);
         assert_eq!(conflict_res.conflicts[0].table, "labels");
-        assert_eq!(conflict_res.conflicts[0].conflicts[0].expected_unit_ref.as_deref(), Some("labels:1.0"));
+        assert_eq!(
+            conflict_res.conflicts[0].conflicts[0]
+                .expected_unit_ref
+                .as_deref(),
+            Some("labels:1.0")
+        );
         assert_eq!(conflict_res.conflicts[0].conflicts[0].actual_unit_ref, None);
 
         // Insert [7, "old"] and capture its actual unit_ref.
@@ -361,8 +384,16 @@ mod tests {
             kind: RelationKind::Bulk,
             key_cols: vec!["unit".into()],
             schema: vec![
-                ColSpec { name: "unit".into(), col_type: "VARCHAR".into(), nullable: false },
-                ColSpec { name: "text".into(), col_type: "VARCHAR".into(), nullable: false },
+                ColSpec {
+                    name: "unit".into(),
+                    col_type: "VARCHAR".into(),
+                    nullable: false,
+                },
+                ColSpec {
+                    name: "text".into(),
+                    col_type: "VARCHAR".into(),
+                    nullable: false,
+                },
             ],
             sql_def: None,
         })
@@ -433,12 +464,10 @@ mod tests {
                 "ocr",
                 "1",
                 "s0",
-                &[
-                    LedgerCandidate {
-                        unit_id: "doc.pdf".into(),
-                        input_hash: format!("in:{sha_b}"),
-                    },
-                ],
+                &[LedgerCandidate {
+                    unit_id: "doc.pdf".into(),
+                    input_hash: format!("in:{sha_b}"),
+                }],
             )
             .unwrap();
         assert_eq!(pend_after.settled, vec!["doc.pdf"]);
@@ -486,8 +515,16 @@ mod tests {
                 kind: RelationKind::Bulk,
                 key_cols: vec!["page".into()],
                 schema: vec![
-                    ColSpec { name: "page".into(), col_type: "VARCHAR".into(), nullable: false },
-                    ColSpec { name: "val".into(), col_type: "VARCHAR".into(), nullable: false },
+                    ColSpec {
+                        name: "page".into(),
+                        col_type: "VARCHAR".into(),
+                        nullable: false,
+                    },
+                    ColSpec {
+                        name: "val".into(),
+                        col_type: "VARCHAR".into(),
+                        nullable: false,
+                    },
                 ],
                 sql_def: None,
             })
@@ -706,10 +743,26 @@ mod tests {
             kind: RelationKind::Mutable,
             key_cols: vec!["id".into()],
             schema: vec![
-                ColSpec { name: "id".into(), col_type: "BIGINT".into(), nullable: false },
-                ColSpec { name: "caption".into(), col_type: "VARCHAR".into(), nullable: true },
-                ColSpec { name: "note".into(), col_type: "VARCHAR".into(), nullable: true },
-                ColSpec { name: "extra".into(), col_type: "VARCHAR".into(), nullable: true },
+                ColSpec {
+                    name: "id".into(),
+                    col_type: "BIGINT".into(),
+                    nullable: false,
+                },
+                ColSpec {
+                    name: "caption".into(),
+                    col_type: "VARCHAR".into(),
+                    nullable: true,
+                },
+                ColSpec {
+                    name: "note".into(),
+                    col_type: "VARCHAR".into(),
+                    nullable: true,
+                },
+                ColSpec {
+                    name: "extra".into(),
+                    col_type: "VARCHAR".into(),
+                    nullable: true,
+                },
             ],
             sql_def: None,
         })
@@ -746,7 +799,10 @@ mod tests {
             }]
         }))
         .unwrap();
-        assert_eq!(b.apply_patch_v2(&bad_patch).err().unwrap().code(), "invalid_argument");
+        assert_eq!(
+            b.apply_patch_v2(&bad_patch).err().unwrap().code(),
+            "invalid_argument"
+        );
 
         // Partial patch updates caption, preserves omitted `note`, and applies explicit `extra: null`.
         let good_patch: PatchV2 = serde_json::from_value(json!({
@@ -782,8 +838,16 @@ mod tests {
                 kind: RelationKind::Bulk,
                 key_cols: vec!["page".into()],
                 schema: vec![
-                    ColSpec { name: "page".into(), col_type: "VARCHAR".into(), nullable: false },
-                    ColSpec { name: "name".into(), col_type: "VARCHAR".into(), nullable: false },
+                    ColSpec {
+                        name: "page".into(),
+                        col_type: "VARCHAR".into(),
+                        nullable: false,
+                    },
+                    ColSpec {
+                        name: "name".into(),
+                        col_type: "VARCHAR".into(),
+                        nullable: false,
+                    },
                 ],
                 sql_def: None,
             })
@@ -818,7 +882,10 @@ mod tests {
             default_unit_id: None,
             replaced_unit_ids: vec![],
             replace_all: false,
-            citations: vec![mk_cite("page7", "people_p7"), mk_cite("page9", "people_p9_cite_only")],
+            citations: vec![
+                mk_cite("page7", "people_p7"),
+                mk_cite("page9", "people_p9_cite_only"),
+            ],
             ledger_entries: vec![],
             overrides: vec![],
             expected_unit_refs: vec![],
@@ -884,5 +951,572 @@ mod tests {
             .collect();
         labels.sort();
         assert_eq!(labels, vec!["extract_p7", "people_p8"]);
+    }
+
+    #[test]
+    fn override_rejects_wrong_key_type_key_field_unknown_field_and_wrong_value_type() {
+        let td = tempfile::tempdir().unwrap();
+        let b = Bucket::open(td.path()).unwrap();
+        b.define_relation(&DefineRelationRequest {
+            name: "items".into(),
+            kind: RelationKind::Bulk,
+            key_cols: vec!["id".into()],
+            schema: vec![
+                ColSpec {
+                    name: "id".into(),
+                    col_type: "BIGINT".into(),
+                    nullable: false,
+                },
+                ColSpec {
+                    name: "caption".into(),
+                    col_type: "VARCHAR".into(),
+                    nullable: true,
+                },
+            ],
+            sql_def: None,
+        })
+        .unwrap();
+
+        let err_str_key = b
+            .write_overrides(&WriteOverridesRequest {
+                overrides: vec![OverrideInput {
+                    target_relation: "items".into(),
+                    subject_key: json!(["1"]),
+                    field: "caption".into(),
+                    value: Some(json!("Bob")),
+                    reviewer: None,
+                }],
+                expected_unit_refs: vec![],
+                overwrite: true,
+                reviewer: None,
+            })
+            .err()
+            .unwrap();
+        assert_eq!(err_str_key.code(), "invalid_argument");
+
+        let err_key_col = b
+            .write_overrides(&WriteOverridesRequest {
+                overrides: vec![OverrideInput {
+                    target_relation: "items".into(),
+                    subject_key: json!([1]),
+                    field: "id".into(),
+                    value: Some(json!(2)),
+                    reviewer: None,
+                }],
+                expected_unit_refs: vec![],
+                overwrite: true,
+                reviewer: None,
+            })
+            .err()
+            .unwrap();
+        assert_eq!(err_key_col.code(), "invalid_argument");
+
+        let err_unknown_field = b
+            .write_overrides(&WriteOverridesRequest {
+                overrides: vec![OverrideInput {
+                    target_relation: "items".into(),
+                    subject_key: json!([1]),
+                    field: "ghost".into(),
+                    value: Some(json!("x")),
+                    reviewer: None,
+                }],
+                expected_unit_refs: vec![],
+                overwrite: true,
+                reviewer: None,
+            })
+            .err()
+            .unwrap();
+        assert_eq!(err_unknown_field.code(), "invalid_argument");
+
+        let err_wrong_val = b
+            .write_overrides(&WriteOverridesRequest {
+                overrides: vec![OverrideInput {
+                    target_relation: "items".into(),
+                    subject_key: json!([1]),
+                    field: "caption".into(),
+                    value: Some(json!(123)),
+                    reviewer: None,
+                }],
+                expected_unit_refs: vec![],
+                overwrite: true,
+                reviewer: None,
+            })
+            .err()
+            .unwrap();
+        assert_eq!(err_wrong_val.code(), "invalid_argument");
+    }
+
+    #[test]
+    fn conflicts_return_true_unbumped_head_rev() {
+        let td = tempfile::tempdir().unwrap();
+        let b = Bucket::open(td.path()).unwrap();
+        mk_labels_relation(&b);
+        b.define_relation(&DefineRelationRequest {
+            name: "bulk_t".into(),
+            kind: RelationKind::Bulk,
+            key_cols: vec!["id".into()],
+            schema: vec![
+                ColSpec {
+                    name: "id".into(),
+                    col_type: "BIGINT".into(),
+                    nullable: false,
+                },
+                ColSpec {
+                    name: "name".into(),
+                    col_type: "VARCHAR".into(),
+                    nullable: true,
+                },
+            ],
+            sql_def: None,
+        })
+        .unwrap();
+
+        let head = b.open_snapshot().unwrap().1.head_rev;
+
+        // 1. write_overrides conflict
+        let ov_res = b
+            .write_overrides(&WriteOverridesRequest {
+                overrides: vec![OverrideInput {
+                    target_relation: "bulk_t".into(),
+                    subject_key: json!([1]),
+                    field: "name".into(),
+                    value: Some(json!("Bob")),
+                    reviewer: None,
+                }],
+                expected_unit_refs: vec![ExpectedUnitRefPair(
+                    json!(["bulk_t", [1], "name"]),
+                    Some("stale:1.1".into()),
+                )],
+                overwrite: false,
+                reviewer: None,
+            })
+            .unwrap();
+        assert_eq!(ov_res.conflicts.len(), 1);
+        assert_eq!(ov_res.rev, head);
+
+        // 2. apply_patch_v2 conflict
+        let bad_patch: PatchV2 = serde_json::from_value(json!({
+            "format": "laceleaf-patch@2",
+            "edits": [{
+                "table": "labels",
+                "key": ["page", "code"],
+                "rows": [{"page": 1, "code": "a", "label": "X"}],
+                "expected_unit_refs": [[[1, "a"], "stale:1.1"]]
+            }]
+        }))
+        .unwrap();
+        let p_res = b.apply_patch_v2(&bad_patch).unwrap();
+        assert_eq!(p_res.conflicts.len(), 1);
+        assert_eq!(p_res.rev, head);
+
+        // 3. commit_bulk_parquet override conflict
+        let mut r = Map::new();
+        r.insert("id".into(), json!(1));
+        r.insert("name".into(), json!("Alice"));
+        r.insert("_ll_unit_id".into(), json!("u1"));
+        let b_res = b
+            .commit_bulk_parquet(&CommitBulkRequest {
+                relation: "bulk_t".into(),
+                rows: vec![r],
+                default_unit_id: None,
+                replaced_unit_ids: vec![],
+                replace_all: false,
+                citations: vec![],
+                ledger_entries: vec![],
+                overrides: vec![OverrideInput {
+                    target_relation: "bulk_t".into(),
+                    subject_key: json!([1]),
+                    field: "name".into(),
+                    value: Some(json!("Bob")),
+                    reviewer: None,
+                }],
+                expected_unit_refs: vec![ExpectedUnitRefPair(
+                    json!(["bulk_t", [1], "name"]),
+                    Some("stale:1.1".into()),
+                )],
+                overwrite_overrides: false,
+                reviewer: None,
+                auto_compact: false,
+            })
+            .unwrap();
+        assert_eq!(b_res.conflicts.len(), 1);
+        assert_eq!(b_res.rev, head);
+    }
+
+    #[test]
+    fn sync_folder_skips_unchanged_and_detects_same_size_same_mtime_replacement() {
+        let td = tempfile::tempdir().unwrap();
+        let src = td.path().join("src");
+        let bucket_dir = td.path().join("bucket");
+        fs::create_dir_all(&src).unwrap();
+        let p = src.join("a.txt");
+        fs::write(&p, b"AAAA").unwrap();
+        let fixed_time = fs::metadata(&p).unwrap().modified().unwrap();
+
+        let b = Bucket::open(&bucket_dir).unwrap();
+        let s1 = b.sync_folder(&src).unwrap();
+        assert_eq!(s1.added, 1);
+        assert_eq!(s1.unchanged, 0);
+
+        let s2 = b.sync_folder(&src).unwrap();
+        assert_eq!(s2.added, 0);
+        assert_eq!(s2.updated, 0);
+        assert_eq!(s2.unchanged, 1);
+        assert_eq!(s2.rev, s1.rev);
+
+        // Replace with same-size bytes and restore identical mtime -> MUST detect update!
+        fs::write(&p, b"BBBB").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_modified(fixed_time)
+            .unwrap();
+        let s3 = b.sync_folder(&src).unwrap();
+        assert_eq!(s3.updated, 1);
+        assert_eq!(s3.unchanged, 0);
+        assert!(s3.rev > s2.rev);
+        let (_g, snap) = b.open_snapshot().unwrap();
+        assert_eq!(snap.files[0].sha256, blobs::sha256_bytes(b"BBBB"));
+    }
+
+    #[test]
+    fn mutable_rejects_wrong_key_type_in_rows_deletes_and_patches() {
+        let td = tempfile::tempdir().unwrap();
+        let b = Bucket::open(td.path()).unwrap();
+        b.define_relation(&DefineRelationRequest {
+            name: "nums".into(),
+            kind: RelationKind::Mutable,
+            key_cols: vec!["id".into()],
+            schema: vec![
+                ColSpec { name: "id".into(), col_type: "BIGINT".into(), nullable: false },
+                ColSpec { name: "label".into(), col_type: "VARCHAR".into(), nullable: true },
+            ],
+            sql_def: None,
+        })
+        .unwrap();
+
+        let mut bad_row = Map::new();
+        bad_row.insert("id".into(), json!("1"));
+        bad_row.insert("label".into(), json!("str key"));
+        let err_row = b
+            .write_mutable(&WriteMutableRequest {
+                relation: "nums".into(),
+                key: None,
+                rows: vec![bad_row],
+                partial: false,
+                delete_keys: vec![],
+                expected_unit_refs: vec![ExpectedUnitRefPair(json!(["1"]), None)],
+                overwrite: false,
+                reviewer: None,
+            })
+            .err()
+            .unwrap();
+        assert_eq!(err_row.code(), "invalid_argument");
+
+        let err_del = b
+            .write_mutable(&WriteMutableRequest {
+                relation: "nums".into(),
+                key: None,
+                rows: vec![],
+                partial: false,
+                delete_keys: vec![json!(["1"])],
+                expected_unit_refs: vec![ExpectedUnitRefPair(json!(["1"]), None)],
+                overwrite: false,
+                reviewer: None,
+            })
+            .err()
+            .unwrap();
+        assert_eq!(err_del.code(), "invalid_argument");
+
+        let bad_patch: PatchV2 = serde_json::from_value(json!({
+            "format": "laceleaf-patch@2",
+            "edits": [{
+                "table": "nums",
+                "key": ["id"],
+                "rows": [{"id": "1", "label": "bad"}],
+                "expected_unit_refs": [[["1"], null]]
+            }]
+        }))
+        .unwrap();
+        assert_eq!(b.apply_patch_v2(&bad_patch).err().unwrap().code(), "invalid_argument");
+    }
+
+    #[test]
+    fn arrow_ipc_ingest_and_streaming_compaction_and_extended_types() {
+        use arrow::array::{Int64Array, StringArray};
+        use arrow::datatypes::{DataType, Field, Schema};
+        use arrow::ipc::writer::StreamWriter;
+        use arrow::record_batch::RecordBatch;
+        use std::sync::Arc;
+
+        let td = tempfile::tempdir().unwrap();
+        let b = Bucket::open(td.path()).unwrap();
+
+        // 1. Arrow IPC ingest + streaming Arrow-native compaction
+        b.define_relation(&DefineRelationRequest {
+            name: "docs".into(),
+            kind: RelationKind::Bulk,
+            key_cols: vec!["id".into()],
+            schema: vec![
+                ColSpec {
+                    name: "id".into(),
+                    col_type: "BIGINT".into(),
+                    nullable: false,
+                },
+                ColSpec {
+                    name: "title".into(),
+                    col_type: "VARCHAR".into(),
+                    nullable: false,
+                },
+            ],
+            sql_def: None,
+        })
+        .unwrap();
+
+        let ipc_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("title", DataType::Utf8, false),
+            Field::new("_ll_unit_id", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            ipc_schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec!["Doc One", "Doc Two"])),
+                Arc::new(StringArray::from(vec!["u1", "u2"])),
+            ],
+        )
+        .unwrap();
+        let mut ipc_buf = Vec::new();
+        {
+            let mut w = StreamWriter::try_new(&mut ipc_buf, &ipc_schema).unwrap();
+            w.write(&batch).unwrap();
+            w.finish().unwrap();
+        }
+
+        let res = b
+            .call(
+                &json!({"op": "commit_bulk_parquet", "relation": "docs", "auto_compact": false})
+                    .to_string(),
+                Some(&ipc_buf),
+            )
+            .unwrap();
+        assert_eq!(res["row_count"], json!(2));
+
+        // Replace u1 via IPC and stream-compact via filter_record_batch.
+        let batch2 = RecordBatch::try_new(
+            ipc_schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1])),
+                Arc::new(StringArray::from(vec!["Doc One v2"])),
+                Arc::new(StringArray::from(vec!["u1"])),
+            ],
+        )
+        .unwrap();
+        let mut ipc_buf2 = Vec::new();
+        {
+            let mut w = StreamWriter::try_new(&mut ipc_buf2, &ipc_schema).unwrap();
+            w.write(&batch2).unwrap();
+            w.finish().unwrap();
+        }
+        b.call(
+            &json!({
+                "op": "commit_bulk_parquet",
+                "relation": "docs",
+                "replaced_unit_ids": ["u1"],
+                "auto_compact": false
+            })
+            .to_string(),
+            Some(&ipc_buf2),
+        )
+        .unwrap();
+
+        let cmp = b.compact_bulk("docs").unwrap();
+        assert!(cmp.compacted);
+        assert_eq!(cmp.live_rows, 2);
+
+        let (_g, snap) = b.open_snapshot().unwrap();
+        let rel = snap.relations.iter().find(|r| r.name == "docs").unwrap();
+        let parts: Vec<_> = snap
+            .bulk_parts
+            .iter()
+            .filter(|p| p.relation == "docs")
+            .map(|p| (p.part_id.clone(), p.abs_path.clone(), p.added_rev))
+            .collect();
+        let (rows, _) = bulk::read_active_bulk_rows(&rel.schema, &parts, &HashMap::new()).unwrap();
+        let mut titles: Vec<&str> = rows.iter().map(|r| r["title"].as_str().unwrap()).collect();
+        titles.sort();
+        assert_eq!(titles, vec!["Doc One v2", "Doc Two"]);
+
+        // 2. Extended journalism types (POINT, LINES, FLOAT32[], TIMESTAMP, BINARY)
+        b.define_relation(&DefineRelationRequest {
+            name: "media".into(),
+            kind: RelationKind::Bulk,
+            key_cols: vec!["id".into()],
+            schema: vec![
+                ColSpec {
+                    name: "id".into(),
+                    col_type: "BIGINT".into(),
+                    nullable: false,
+                },
+                ColSpec {
+                    name: "loc".into(),
+                    col_type: "POINT".into(),
+                    nullable: true,
+                },
+                ColSpec {
+                    name: "lines".into(),
+                    col_type: "LINES".into(),
+                    nullable: true,
+                },
+                ColSpec {
+                    name: "vec".into(),
+                    col_type: "FLOAT[]".into(),
+                    nullable: true,
+                },
+                ColSpec {
+                    name: "ts".into(),
+                    col_type: "TIMESTAMP".into(),
+                    nullable: true,
+                },
+                ColSpec {
+                    name: "raw".into(),
+                    col_type: "BINARY".into(),
+                    nullable: true,
+                },
+            ],
+            sql_def: None,
+        })
+        .unwrap();
+
+        let mut mrow = Map::new();
+        mrow.insert("id".into(), json!(1));
+        mrow.insert("loc".into(), json!({"lat": 40.71, "lon": -74.0}));
+        mrow.insert(
+            "lines".into(),
+            json!([{"text": "Hello", "x0": 0.1, "y0": 0.2, "x1": 0.5, "y1": 0.3}]),
+        );
+        mrow.insert("vec".into(), json!([0.1, 0.2, 0.3]));
+        mrow.insert("ts".into(), json!("2026-12-20T12:00:00Z"));
+        mrow.insert("raw".into(), json!("deadbeef"));
+        mrow.insert("_ll_unit_id".into(), json!("m1"));
+        let mr = b
+            .commit_bulk_parquet(&CommitBulkRequest {
+                relation: "media".into(),
+                rows: vec![mrow],
+                default_unit_id: None,
+                replaced_unit_ids: vec![],
+                replace_all: false,
+                citations: vec![],
+                ledger_entries: vec![],
+                overrides: vec![],
+                expected_unit_refs: vec![],
+                overwrite_overrides: false,
+                reviewer: None,
+                auto_compact: false,
+            })
+            .unwrap();
+        assert_eq!(mr.row_count, 1);
+        let cmp_media = b.compact_bulk("media").unwrap();
+        assert!(cmp_media.compacted);
+        assert_eq!(cmp_media.live_rows, 1);
+
+        // Invalid hex for BINARY and invalid/integer TIMESTAMP must fail on overrides, bulk, and mutable.
+        assert_eq!(
+            b.write_overrides(&WriteOverridesRequest {
+                overrides: vec![OverrideInput {
+                    target_relation: "media".into(),
+                    subject_key: json!([1]),
+                    field: "raw".into(),
+                    value: Some(json!("not-hex!")),
+                    reviewer: None,
+                }],
+                expected_unit_refs: vec![],
+                overwrite: true,
+                reviewer: None,
+            })
+            .err()
+            .unwrap()
+            .code(),
+            "invalid_argument"
+        );
+        assert_eq!(
+            b.write_overrides(&WriteOverridesRequest {
+                overrides: vec![OverrideInput {
+                    target_relation: "media".into(),
+                    subject_key: json!([1]),
+                    field: "ts".into(),
+                    value: Some(json!("not-a-timestamp")),
+                    reviewer: None,
+                }],
+                expected_unit_refs: vec![],
+                overwrite: true,
+                reviewer: None,
+            })
+            .err()
+            .unwrap()
+            .code(),
+            "invalid_argument"
+        );
+        let mut ok_ts_bulk = Map::new();
+        ok_ts_bulk.insert("id".into(), json!(2));
+        ok_ts_bulk.insert("ts".into(), json!(1700000000000000i64));
+        ok_ts_bulk.insert("_ll_unit_id".into(), json!("m2"));
+        let r_ts = b
+            .commit_bulk_parquet(&CommitBulkRequest {
+                relation: "media".into(),
+                rows: vec![ok_ts_bulk],
+                default_unit_id: None,
+                replaced_unit_ids: vec![],
+                replace_all: false,
+                citations: vec![],
+                ledger_entries: vec![],
+                overrides: vec![OverrideInput {
+                    target_relation: "media".into(),
+                    subject_key: json!([2]),
+                    field: "ts".into(),
+                    value: Some(json!(1700000000000000i64)),
+                    reviewer: None,
+                }],
+                expected_unit_refs: vec![],
+                overwrite_overrides: true,
+                reviewer: None,
+                auto_compact: false,
+            })
+            .unwrap();
+        assert_eq!(r_ts.row_count, 1);
+        assert_eq!(r_ts.overrides_applied, 1);
+        b.define_relation(&DefineRelationRequest {
+            name: "mut_media".into(),
+            kind: RelationKind::Mutable,
+            key_cols: vec!["id".into()],
+            schema: vec![
+                ColSpec { name: "id".into(), col_type: "BIGINT".into(), nullable: false },
+                ColSpec { name: "raw".into(), col_type: "BINARY".into(), nullable: true },
+                ColSpec { name: "ts".into(), col_type: "TIMESTAMP".into(), nullable: true },
+            ],
+            sql_def: None,
+        })
+        .unwrap();
+        let mut bad_mut = Map::new();
+        bad_mut.insert("id".into(), json!(1));
+        bad_mut.insert("raw".into(), json!("zz"));
+        assert_eq!(
+            b.write_mutable(&WriteMutableRequest {
+                relation: "mut_media".into(),
+                key: None,
+                rows: vec![bad_mut],
+                partial: false,
+                delete_keys: vec![],
+                expected_unit_refs: vec![],
+                overwrite: true,
+                reviewer: None,
+            })
+            .err()
+            .unwrap()
+            .code(),
+            "invalid_argument"
+        );
     }
 }

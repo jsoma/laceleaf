@@ -2,6 +2,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use crate::Bucket;
 use crate::bulk::{CommitBulkRequest, DefineRelationRequest};
 use crate::error::{CoreError, CoreResult};
 use crate::identity::handle_identity_op;
@@ -9,15 +10,13 @@ use crate::ledger::{AcceptChangesEntry, LedgerCandidate};
 use crate::mutable::{CitationInput, ReviewInput, WriteMutableRequest, WriteOverridesRequest};
 use crate::patch::PatchV2;
 use crate::publish::PublishEditionRequest;
-use crate::Bucket;
 
 /// Unified JSON dispatcher behind `ll_call(handle, op_json, in_bytes, in_len, ...)`.
 pub fn dispatch(bucket: &Bucket, op_json: &str, in_bytes: Option<&[u8]>) -> CoreResult<Value> {
     let req: Value = serde_json::from_str(op_json)?;
-    let op = req
-        .get("op")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| CoreError::InvalidArgument("op_json must include string field 'op'".into()))?;
+    let op = req.get("op").and_then(|v| v.as_str()).ok_or_else(|| {
+        CoreError::InvalidArgument("op_json must include string field 'op'".into())
+    })?;
 
     match op {
         "identity" => handle_identity_op(&req),
@@ -55,10 +54,9 @@ pub fn dispatch(bucket: &Bucket, op_json: &str, in_bytes: Option<&[u8]>) -> Core
             }))
         }
         "sync_folder" => {
-            let folder = req
-                .get("folder")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| CoreError::InvalidArgument("sync_folder requires 'folder'".into()))?;
+            let folder = req.get("folder").and_then(|v| v.as_str()).ok_or_else(|| {
+                CoreError::InvalidArgument("sync_folder requires 'folder'".into())
+            })?;
             let res = bucket.sync_folder(Path::new(folder))?;
             Ok(serde_json::to_value(res)?)
         }
@@ -69,14 +67,16 @@ pub fn dispatch(bucket: &Bucket, op_json: &str, in_bytes: Option<&[u8]>) -> Core
         }
         "commit_bulk_parquet" => {
             let parsed: CommitBulkRequest = serde_json::from_value(req)?;
-            let res = bucket.commit_bulk_parquet(&parsed)?;
+            let res = bucket.commit_bulk_parquet_ipc(&parsed, in_bytes)?;
             Ok(serde_json::to_value(res)?)
         }
         "compact_bulk" => {
             let relation = req
                 .get("relation")
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| CoreError::InvalidArgument("compact_bulk requires 'relation'".into()))?;
+                .ok_or_else(|| {
+                    CoreError::InvalidArgument("compact_bulk requires 'relation'".into())
+                })?;
             let res = bucket.compact_bulk(relation)?;
             Ok(serde_json::to_value(res)?)
         }
@@ -91,10 +91,9 @@ pub fn dispatch(bucket: &Bucket, op_json: &str, in_bytes: Option<&[u8]>) -> Core
             Ok(serde_json::to_value(res)?)
         }
         "ledger_pending" => {
-            let layer = req
-                .get("layer")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| CoreError::InvalidArgument("ledger_pending requires 'layer'".into()))?;
+            let layer = req.get("layer").and_then(|v| v.as_str()).ok_or_else(|| {
+                CoreError::InvalidArgument("ledger_pending requires 'layer'".into())
+            })?;
             let tool_version = req
                 .get("tool_version")
                 .and_then(|v| v.as_str())
@@ -113,12 +112,9 @@ pub fn dispatch(bucket: &Bucket, op_json: &str, in_bytes: Option<&[u8]>) -> Core
             Ok(serde_json::to_value(res)?)
         }
         "ledger_accept_changes" => {
-            let layer = req
-                .get("layer")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| {
-                    CoreError::InvalidArgument("ledger_accept_changes requires 'layer'".into())
-                })?;
+            let layer = req.get("layer").and_then(|v| v.as_str()).ok_or_else(|| {
+                CoreError::InvalidArgument("ledger_accept_changes requires 'layer'".into())
+            })?;
             let entries: Vec<AcceptChangesEntry> = match req.get("entries") {
                 Some(v) => serde_json::from_value(v.clone())?,
                 None => Vec::new(),

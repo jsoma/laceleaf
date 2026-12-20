@@ -713,6 +713,7 @@ name = "laceleaf-core"
 version = "0.1.0"
 dependencies = [
  "arrow",
+ "arrow-select",
  "blake2",
  "chrono",
  "duckdb",

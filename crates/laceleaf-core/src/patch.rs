@@ -4,10 +4,10 @@ use serde_json::{Map, Value};
 
 use crate::error::{CoreError, CoreResult};
 use crate::mutable::{
-    write_mutable_in_tx, write_reviews_in_tx, ExpectedUnitRefPair, KeyConflict, ReviewInput,
-    WriteMutableRequest,
+    ExpectedUnitRefPair, KeyConflict, ReviewInput, WriteMutableRequest,
+    check_mutable_conflicts_in_tx, write_mutable_in_tx, write_reviews_in_tx,
 };
-use crate::schema::bump_head_rev;
+use crate::schema::{bump_head_rev, current_head_rev};
 
 pub const PATCH_V2_FORMAT: &str = "laceleaf-patch@2";
 
@@ -90,14 +90,12 @@ pub fn apply_patch_v2(conn: &mut Connection, patch: &PatchV2) -> CoreResult<Appl
     }
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let rev = bump_head_rev(&tx)?;
 
-    let mut applied_rows = 0usize;
-    let mut deleted_rows = 0usize;
-    let mut all_conflicts = Vec::new();
-
-    for edit in &patch.edits {
-        let req = WriteMutableRequest {
+    // Pre-check all edits BEFORE bumping head_rev so conflicts return the true committed rev.
+    let edit_reqs: Vec<WriteMutableRequest> = patch
+        .edits
+        .iter()
+        .map(|edit| WriteMutableRequest {
             relation: edit.table.clone(),
             key: Some(edit.key.clone()),
             rows: edit.rows.clone(),
@@ -106,21 +104,22 @@ pub fn apply_patch_v2(conn: &mut Connection, patch: &PatchV2) -> CoreResult<Appl
             expected_unit_refs: edit.expected_unit_refs.clone(),
             overwrite: edit.overwrite,
             reviewer: edit.reviewer.clone().or_else(|| patch.reviewer.clone()),
-        };
-        let res = write_mutable_in_tx(&tx, &req, false)?;
-        if !res.conflicts.is_empty() {
+        })
+        .collect();
+
+    let mut all_conflicts = Vec::new();
+    for req in &edit_reqs {
+        let conflicts = check_mutable_conflicts_in_tx(&tx, req)?;
+        if !conflicts.is_empty() {
             all_conflicts.push(PatchEditConflict {
-                table: edit.table.clone(),
-                conflicts: res.conflicts,
+                table: req.relation.clone(),
+                conflicts,
             });
-        } else {
-            applied_rows += res.applied;
-            deleted_rows += res.deleted;
         }
     }
 
     if !all_conflicts.is_empty() {
-        let cur_rev = crate::schema::current_head_rev(&tx)?;
+        let cur_rev = current_head_rev(&tx)?;
         return Ok(ApplyPatchResult {
             applied_rows: 0,
             deleted_rows: 0,
@@ -128,6 +127,24 @@ pub fn apply_patch_v2(conn: &mut Connection, patch: &PatchV2) -> CoreResult<Appl
             conflicts: all_conflicts,
             rev: cur_rev,
         });
+    }
+
+    let has_work = edit_reqs
+        .iter()
+        .any(|r| !r.rows.is_empty() || !r.delete_keys.is_empty())
+        || !patch.reviews.is_empty();
+    let rev = if has_work {
+        bump_head_rev(&tx)?
+    } else {
+        current_head_rev(&tx)?
+    };
+
+    let mut applied_rows = 0usize;
+    let mut deleted_rows = 0usize;
+    for req in &edit_reqs {
+        let res = write_mutable_in_tx(&tx, req, false)?;
+        applied_rows += res.applied;
+        deleted_rows += res.deleted;
     }
 
     let review_inputs: Vec<ReviewInput> = patch

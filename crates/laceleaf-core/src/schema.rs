@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, Field, Schema};
+use arrow::datatypes::{DataType, Field, Fields, Schema, TimeUnit};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
@@ -182,13 +182,42 @@ fn default_true() -> bool {
     true
 }
 
+pub fn point_fields() -> Fields {
+    Fields::from(vec![
+        Field::new("lat", DataType::Float64, false),
+        Field::new("lon", DataType::Float64, false),
+    ])
+}
+
+pub fn line_fields() -> Fields {
+    Fields::from(vec![
+        Field::new("text", DataType::Utf8, false),
+        Field::new("x0", DataType::Float64, false),
+        Field::new("y0", DataType::Float64, false),
+        Field::new("x1", DataType::Float64, false),
+        Field::new("y1", DataType::Float64, false),
+    ])
+}
+
 pub fn col_type_to_arrow(t: &str) -> CoreResult<DataType> {
     let norm = t.trim().to_ascii_uppercase();
     match norm.as_str() {
         "VARCHAR" | "STRING" | "TEXT" | "STR" | "CITE" | "DOC" => Ok(DataType::Utf8),
         "BIGINT" | "INT64" | "INTEGER" | "INT" => Ok(DataType::Int64),
         "DOUBLE" | "FLOAT64" | "FLOAT" | "REAL" => Ok(DataType::Float64),
+        "FLOAT32" | "REAL32" => Ok(DataType::Float32),
         "BOOLEAN" | "BOOL" => Ok(DataType::Boolean),
+        "BINARY" | "BLOB" | "BYTES" => Ok(DataType::Binary),
+        "TIMESTAMP" | "TIMESTAMPTZ" => Ok(DataType::Timestamp(
+            TimeUnit::Microsecond,
+            Some("UTC".into()),
+        )),
+        "POINT" => Ok(DataType::Struct(point_fields())),
+        "LINES" => Ok(DataType::List(Arc::new(Field::new(
+            "item",
+            DataType::Struct(line_fields()),
+            true,
+        )))),
         "VARCHAR[]" | "LIST[STR]" => Ok(DataType::List(Arc::new(Field::new(
             "item",
             DataType::Utf8,
@@ -199,6 +228,153 @@ pub fn col_type_to_arrow(t: &str) -> CoreResult<DataType> {
             DataType::Float64,
             true,
         )))),
+        "FLOAT[]" | "FLOAT32[]" | "LIST[FLOAT32]" => Ok(DataType::List(Arc::new(Field::new(
+            "item",
+            DataType::Float32,
+            true,
+        )))),
+        other => Err(CoreError::InvalidArgument(format!(
+            "unsupported column type: {other}"
+        ))),
+    }
+}
+
+/// Strictly validate a JSON value against a declared `ColSpec` type at write boundaries
+/// (used for subject keys and override field values so string `"1"` cannot silently coerce to `BIGINT`).
+pub fn validate_json_value_for_col_type(
+    val: &serde_json::Value,
+    col_type: &str,
+    nullable: bool,
+    label: &str,
+) -> CoreResult<()> {
+    use serde_json::Value;
+    if val.is_null() {
+        if nullable {
+            return Ok(());
+        }
+        return Err(CoreError::InvalidArgument(format!(
+            "{label} cannot be null for non-nullable {col_type}"
+        )));
+    }
+    let dt = col_type_to_arrow(col_type)?;
+    match dt {
+        DataType::Utf8 => match val {
+            Value::String(_) => Ok(()),
+            other => Err(CoreError::InvalidArgument(format!(
+                "{label} expects {col_type} (string), got {other}"
+            ))),
+        },
+        DataType::Binary => match val {
+            Value::String(s) => hex::decode(s).map(|_| ()).map_err(|e| {
+                CoreError::InvalidArgument(format!(
+                    "{label} expects {col_type} (valid hex string): {e}"
+                ))
+            }),
+            other => Err(CoreError::InvalidArgument(format!(
+                "{label} expects {col_type} (hex string), got {other}"
+            ))),
+        },
+        DataType::Timestamp(_, _) => match val {
+            Value::Number(n) if n.is_i64() => Ok(()),
+            Value::String(s) => chrono::DateTime::parse_from_rfc3339(s)
+                .map(|_| ())
+                .map_err(|e| {
+                    CoreError::InvalidArgument(format!(
+                        "{label} expects {col_type} (RFC3339 string or int64 micros): {e}"
+                    ))
+                }),
+            other => Err(CoreError::InvalidArgument(format!(
+                "{label} expects {col_type} (RFC3339 string or int64 micros), got {other}"
+            ))),
+        },
+        DataType::Int64 => match val {
+            Value::Number(n) if n.is_i64() => Ok(()),
+            other => Err(CoreError::InvalidArgument(format!(
+                "{label} expects {col_type} (integer), got {other}"
+            ))),
+        },
+        DataType::Float64 | DataType::Float32 => match val {
+            Value::Number(n) if n.as_f64().is_some_and(f64::is_finite) => Ok(()),
+            other => Err(CoreError::InvalidArgument(format!(
+                "{label} expects {col_type} (finite number), got {other}"
+            ))),
+        },
+        DataType::Boolean => match val {
+            Value::Bool(_) => Ok(()),
+            other => Err(CoreError::InvalidArgument(format!(
+                "{label} expects {col_type} (boolean), got {other}"
+            ))),
+        },
+        DataType::Struct(fields) => match val {
+            Value::Object(map) => {
+                for f in fields.iter() {
+                    let v = map.get(f.name()).ok_or_else(|| {
+                        CoreError::InvalidArgument(format!(
+                            "{label} struct missing field {:?}",
+                            f.name()
+                        ))
+                    })?;
+                    let sub_ty = match f.data_type() {
+                        DataType::Utf8 => "VARCHAR",
+                        DataType::Float64 => "DOUBLE",
+                        _ => "VARCHAR",
+                    };
+                    validate_json_value_for_col_type(v, sub_ty, f.is_nullable(), f.name())?;
+                }
+                Ok(())
+            }
+            other => Err(CoreError::InvalidArgument(format!(
+                "{label} expects {col_type} (object), got {other}"
+            ))),
+        },
+        DataType::List(item) => match val {
+            Value::Array(items) => {
+                let item_ty = match item.data_type() {
+                    DataType::Utf8 => "VARCHAR",
+                    DataType::Float64 => "DOUBLE",
+                    DataType::Float32 => "FLOAT32",
+                    DataType::Struct(_) => "LINES_ITEM",
+                    _ => "VARCHAR",
+                };
+                for (i, it) in items.iter().enumerate() {
+                    if item_ty == "LINES_ITEM" {
+                        if it.is_null() {
+                            continue;
+                        }
+                        let obj = it.as_object().ok_or_else(|| {
+                            CoreError::InvalidArgument(format!(
+                                "{label}[{i}] expects line struct object, got {it}"
+                            ))
+                        })?;
+                        for f in line_fields().iter() {
+                            let v = obj.get(f.name()).ok_or_else(|| {
+                                CoreError::InvalidArgument(format!(
+                                    "{label}[{i}] missing field {:?}",
+                                    f.name()
+                                ))
+                            })?;
+                            let sub_ty = if matches!(f.data_type(), DataType::Utf8) {
+                                "VARCHAR"
+                            } else {
+                                "DOUBLE"
+                            };
+                            validate_json_value_for_col_type(v, sub_ty, f.is_nullable(), f.name())?;
+                        }
+                    } else {
+                        validate_json_value_for_col_type(
+                            it,
+                            item_ty,
+                            true,
+                            &format!("{label}[{i}]"),
+                        )?;
+                    }
+                }
+                Ok(())
+            }
+            other => Err(CoreError::InvalidArgument(format!(
+                "{label} expects {col_type} (array), got {other}"
+            ))),
+        },
         other => Err(CoreError::InvalidArgument(format!(
             "unsupported column type: {other}"
         ))),
@@ -220,13 +396,41 @@ pub fn build_arrow_schema(cols: &[ColSpec], include_bulk_meta: bool) -> CoreResu
 
 pub fn citations_bulk_schema() -> Vec<ColSpec> {
     vec![
-        ColSpec { name: "citation_ref".into(), col_type: "VARCHAR".into(), nullable: false },
-        ColSpec { name: "unit_ref".into(), col_type: "VARCHAR".into(), nullable: false },
-        ColSpec { name: "kind".into(), col_type: "VARCHAR".into(), nullable: false },
-        ColSpec { name: "version".into(), col_type: "BIGINT".into(), nullable: false },
-        ColSpec { name: "payload_json".into(), col_type: "VARCHAR".into(), nullable: false },
-        ColSpec { name: "quote".into(), col_type: "VARCHAR".into(), nullable: true },
-        ColSpec { name: "label".into(), col_type: "VARCHAR".into(), nullable: true },
+        ColSpec {
+            name: "citation_ref".into(),
+            col_type: "VARCHAR".into(),
+            nullable: false,
+        },
+        ColSpec {
+            name: "unit_ref".into(),
+            col_type: "VARCHAR".into(),
+            nullable: false,
+        },
+        ColSpec {
+            name: "kind".into(),
+            col_type: "VARCHAR".into(),
+            nullable: false,
+        },
+        ColSpec {
+            name: "version".into(),
+            col_type: "BIGINT".into(),
+            nullable: false,
+        },
+        ColSpec {
+            name: "payload_json".into(),
+            col_type: "VARCHAR".into(),
+            nullable: false,
+        },
+        ColSpec {
+            name: "quote".into(),
+            col_type: "VARCHAR".into(),
+            nullable: true,
+        },
+        ColSpec {
+            name: "label".into(),
+            col_type: "VARCHAR".into(),
+            nullable: true,
+        },
     ]
 }
 
@@ -295,11 +499,9 @@ pub fn initialize_database(conn: &mut Connection) -> CoreResult<()> {
 }
 
 pub fn bump_head_rev(tx: &rusqlite::Transaction<'_>) -> CoreResult<i64> {
-    let cur: String = tx.query_row(
-        "SELECT value FROM meta WHERE key = 'head_rev'",
-        [],
-        |r| r.get(0),
-    )?;
+    let cur: String = tx.query_row("SELECT value FROM meta WHERE key = 'head_rev'", [], |r| {
+        r.get(0)
+    })?;
     let next = cur
         .parse::<i64>()
         .map_err(|e| CoreError::Internal(format!("invalid head_rev: {e}")))?
@@ -312,11 +514,9 @@ pub fn bump_head_rev(tx: &rusqlite::Transaction<'_>) -> CoreResult<i64> {
 }
 
 pub fn current_head_rev(tx: &rusqlite::Transaction<'_>) -> CoreResult<i64> {
-    let cur: String = tx.query_row(
-        "SELECT value FROM meta WHERE key = 'head_rev'",
-        [],
-        |r| r.get(0),
-    )?;
+    let cur: String = tx.query_row("SELECT value FROM meta WHERE key = 'head_rev'", [], |r| {
+        r.get(0)
+    })?;
     cur.parse::<i64>()
         .map_err(|e| CoreError::Internal(format!("invalid head_rev: {e}")))
 }

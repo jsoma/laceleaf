@@ -10,9 +10,6 @@ pub enum CoreError {
     #[error("not_found: {0}")]
     NotFound(String),
 
-    #[error("conflict: {0}")]
-    Conflict(String),
-
     #[error("read_only: {0}")]
     ReadOnly(String),
 
@@ -49,7 +46,6 @@ impl CoreError {
         match self {
             Self::InvalidArgument(_) => "invalid_argument",
             Self::NotFound(_) => "not_found",
-            Self::Conflict(_) => "conflict",
             Self::ReadOnly(_) => "read_only",
             Self::UnsupportedVersion(_) => "unsupported_version",
             Self::CitationMismatch(_) => "citation_mismatch",

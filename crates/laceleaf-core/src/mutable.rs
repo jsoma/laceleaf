@@ -6,10 +6,13 @@ use serde_json::{Map, Value};
 
 use crate::error::{CoreError, CoreResult};
 use crate::identity::{
-    canonical_json, citation_ref, digest, location_from_fixture_args, validate_plugin_kind,
-    CitationOptions,
+    CitationOptions, canonical_json, citation_ref, digest, location_from_fixture_args,
+    validate_plugin_kind,
 };
-use crate::schema::{bump_head_rev, now_iso, RelationKind};
+use crate::schema::{
+    ColSpec, RelationKind, bump_head_rev, current_head_rev, now_iso,
+    validate_json_value_for_col_type,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct KeyConflict {
@@ -143,7 +146,7 @@ pub fn normalize_key_value(raw: &Value, expected_len: usize) -> CoreResult<Value
         _ => {
             return Err(CoreError::InvalidArgument(format!(
                 "key must be an array of length {expected_len}, got {raw}"
-            )))
+            )));
         }
     };
     if arr.len() != expected_len {
@@ -182,20 +185,20 @@ pub fn make_unit_ref(relation: &str, key_json: &str, rev: i64) -> CoreResult<Str
     Ok(format!("{relation}:{entity}.{rev}"))
 }
 
-fn load_relation_key_cols(
+fn load_relation_meta(
     tx: &Transaction<'_>,
     relation: &str,
     expected_kind: RelationKind,
-) -> CoreResult<Vec<String>> {
-    let row: Option<(String, String)> = tx
+) -> CoreResult<(Vec<String>, Vec<ColSpec>)> {
+    let row: Option<(String, String, String)> = tx
         .query_row(
-            "SELECT kind, key_cols_json FROM relations WHERE name = ?1",
+            "SELECT kind, key_cols_json, schema_json FROM relations WHERE name = ?1",
             [relation],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    let (kind_s, key_cols_json) = row
-        .ok_or_else(|| CoreError::NotFound(format!("relation {relation:?} not found")))?;
+    let (kind_s, key_cols_json, schema_json) =
+        row.ok_or_else(|| CoreError::NotFound(format!("relation {relation:?} not found")))?;
     let kind = RelationKind::parse(&kind_s)?;
     if kind != expected_kind {
         return Err(CoreError::InvalidArgument(format!(
@@ -209,15 +212,40 @@ fn load_relation_key_cols(
             "relation {relation:?} must declare at least one key column"
         )));
     }
-    Ok(key_cols)
+    let schema: Vec<ColSpec> = serde_json::from_str(&schema_json)?;
+    Ok((key_cols, schema))
 }
 
-pub fn write_mutable_in_tx(
+fn validate_key_tuple(
+    relation: &str,
+    key_cols: &[String],
+    schema: &[ColSpec],
+    norm_key: &Value,
+) -> CoreResult<()> {
+    let vals = norm_key
+        .as_array()
+        .ok_or_else(|| CoreError::Internal("normalized key is not array".into()))?;
+    for (i, kcol) in key_cols.iter().enumerate() {
+        let kspec = schema.iter().find(|c| &c.name == kcol).ok_or_else(|| {
+            CoreError::Internal(format!(
+                "key column {kcol:?} missing from schema of {relation:?}"
+            ))
+        })?;
+        validate_json_value_for_col_type(
+            &vals[i],
+            &kspec.col_type,
+            kspec.nullable,
+            &format!("{relation}.key[{kcol}]"),
+        )?;
+    }
+    Ok(())
+}
+
+pub fn check_mutable_conflicts_in_tx(
     tx: &Transaction<'_>,
     req: &WriteMutableRequest,
-    bump_rev: bool,
-) -> CoreResult<WriteMutableResult> {
-    let key_cols = load_relation_key_cols(tx, &req.relation, RelationKind::Mutable)?;
+) -> CoreResult<Vec<KeyConflict>> {
+    let (key_cols, schema) = load_relation_meta(tx, &req.relation, RelationKind::Mutable)?;
     if let Some(declared_key) = &req.key {
         if declared_key != &key_cols {
             return Err(CoreError::InvalidArgument(format!(
@@ -229,25 +257,11 @@ pub fn write_mutable_in_tx(
     let mut expected_map: BTreeMap<String, Option<String>> = BTreeMap::new();
     for ExpectedUnitRefPair(k, exp) in &req.expected_unit_refs {
         let norm_k = normalize_key_value(k, key_cols.len())?;
+        validate_key_tuple(&req.relation, &key_cols, &schema, &norm_k)?;
         expected_map.insert(canonical_json(&norm_k)?, exp.clone());
     }
-
-    // Collect all touched keys in deterministic order.
-    let mut touched_upserts: Vec<(String, Value, Map<String, Value>)> = Vec::new();
-    for row in &req.rows {
-        let kv = extract_row_key(row, &key_cols)?;
-        let kj = canonical_json(&kv)?;
-        touched_upserts.push((kj, kv, row.clone()));
-    }
-    let mut touched_deletes: Vec<(String, Value)> = Vec::new();
-    for dk in &req.delete_keys {
-        let kv = normalize_key_value(dk, key_cols.len())?;
-        let kj = canonical_json(&kv)?;
-        touched_deletes.push((kj, kv));
-    }
-
     let mut conflicts = Vec::new();
-    let check_key = |kj: &str, kv: &Value, conflicts: &mut Vec<KeyConflict>| -> CoreResult<()> {
+    let check_one = |kj: &str, kv: &Value, conflicts: &mut Vec<KeyConflict>| -> CoreResult<()> {
         if req.overwrite {
             return Ok(());
         }
@@ -279,16 +293,40 @@ pub fn write_mutable_in_tx(
         }
         Ok(())
     };
-
-    for (kj, kv, _) in &touched_upserts {
-        check_key(kj, kv, &mut conflicts)?;
+    for row in &req.rows {
+        let kv = extract_row_key(row, &key_cols)?;
+        validate_key_tuple(&req.relation, &key_cols, &schema, &kv)?;
+        for col in &schema {
+            if let Some(v) = row.get(&col.name) {
+                validate_json_value_for_col_type(
+                    v,
+                    &col.col_type,
+                    col.nullable,
+                    &format!("{}.{}", req.relation, col.name),
+                )?;
+            }
+        }
+        let kj = canonical_json(&kv)?;
+        check_one(&kj, &kv, &mut conflicts)?;
     }
-    for (kj, kv) in &touched_deletes {
-        check_key(kj, kv, &mut conflicts)?;
+    for dk in &req.delete_keys {
+        let kv = normalize_key_value(dk, key_cols.len())?;
+        validate_key_tuple(&req.relation, &key_cols, &schema, &kv)?;
+        let kj = canonical_json(&kv)?;
+        check_one(&kj, &kv, &mut conflicts)?;
     }
+    Ok(conflicts)
+}
 
+pub fn write_mutable_in_tx(
+    tx: &Transaction<'_>,
+    req: &WriteMutableRequest,
+    bump_rev: bool,
+) -> CoreResult<WriteMutableResult> {
+    let (key_cols, _) = load_relation_meta(tx, &req.relation, RelationKind::Mutable)?;
+    let conflicts = check_mutable_conflicts_in_tx(tx, req)?;
     if !conflicts.is_empty() {
-        let rev = crate::schema::current_head_rev(tx)?;
+        let rev = current_head_rev(tx)?;
         return Ok(WriteMutableResult {
             applied: 0,
             deleted: 0,
@@ -298,8 +336,21 @@ pub fn write_mutable_in_tx(
         });
     }
 
+    let mut touched_upserts: Vec<(String, Value, Map<String, Value>)> = Vec::new();
+    for row in &req.rows {
+        let kv = extract_row_key(row, &key_cols)?;
+        let kj = canonical_json(&kv)?;
+        touched_upserts.push((kj, kv, row.clone()));
+    }
+    let mut touched_deletes: Vec<(String, Value)> = Vec::new();
+    for dk in &req.delete_keys {
+        let kv = normalize_key_value(dk, key_cols.len())?;
+        let kj = canonical_json(&kv)?;
+        touched_deletes.push((kj, kv));
+    }
+
     if touched_upserts.is_empty() && touched_deletes.is_empty() {
-        let rev = crate::schema::current_head_rev(tx)?;
+        let rev = current_head_rev(tx)?;
         return Ok(WriteMutableResult {
             applied: 0,
             deleted: 0,
@@ -312,7 +363,7 @@ pub fn write_mutable_in_tx(
     let rev = if bump_rev {
         bump_head_rev(tx)?
     } else {
-        crate::schema::current_head_rev(tx)?
+        current_head_rev(tx)?
     };
     let now = now_iso();
     let mut unit_refs = BTreeMap::new();
@@ -400,30 +451,77 @@ pub fn write_mutable(
 fn override_composite_key(target_relation: &str, subject_key_json: &str, field: &str) -> Value {
     Value::Array(vec![
         Value::String(target_relation.to_string()),
-        serde_json::from_str(subject_key_json).unwrap_or(Value::String(subject_key_json.to_string())),
+        serde_json::from_str(subject_key_json)
+            .unwrap_or(Value::String(subject_key_json.to_string())),
         Value::String(field.to_string()),
     ])
 }
 
-/// Apply overrides inside an existing SQLite `BEGIN IMMEDIATE` transaction (shared with `commit_bulk_parquet`).
-/// When `conflicts` is non-empty, nothing was mutated in `tx` so the caller can roll back cleanly.
-pub fn apply_overrides_in_tx(
+pub struct PreparedOverride {
+    target_relation: String,
+    subject_key_json: String,
+    field: String,
+    full_key: Value,
+    value: Option<Value>,
+    reviewer: Option<String>,
+}
+
+/// Strictly validate override key types, forbid key-column and unknown-field overrides,
+/// validate override value types, and check `expected_unit_refs` BEFORE bumping `head_rev`.
+pub fn prepare_overrides_in_tx(
     tx: &Transaction<'_>,
     req: &WriteOverridesRequest,
-    rev: i64,
-) -> CoreResult<WriteOverridesResult> {
+) -> CoreResult<(Vec<PreparedOverride>, Vec<KeyConflict>)> {
     let mut expected_map: BTreeMap<String, Option<String>> = BTreeMap::new();
     for ExpectedUnitRefPair(k, exp) in &req.expected_unit_refs {
         expected_map.insert(canonical_json(k)?, exp.clone());
     }
 
-    let mut prepared: Vec<(String, String, String, Value, Option<Value>, Option<String>)> =
-        Vec::with_capacity(req.overrides.len());
+    let mut prepared = Vec::with_capacity(req.overrides.len());
     let mut conflicts = Vec::new();
 
     for ov in &req.overrides {
-        let key_cols = load_relation_key_cols(tx, &ov.target_relation, RelationKind::Bulk)?;
+        let (key_cols, schema) = load_relation_meta(tx, &ov.target_relation, RelationKind::Bulk)?;
+        if key_cols.contains(&ov.field) {
+            return Err(CoreError::InvalidArgument(format!(
+                "cannot override key column {:?} of bulk relation {:?}",
+                ov.field, ov.target_relation
+            )));
+        }
+        let field_spec = schema.iter().find(|c| c.name == ov.field).ok_or_else(|| {
+            CoreError::InvalidArgument(format!(
+                "unknown field {:?} on bulk relation {:?}",
+                ov.field, ov.target_relation
+            ))
+        })?;
+
         let norm_subj = normalize_key_value(&ov.subject_key, key_cols.len())?;
+        let key_vals = norm_subj
+            .as_array()
+            .ok_or_else(|| CoreError::Internal("normalized subject_key is not array".into()))?;
+        for (i, kcol) in key_cols.iter().enumerate() {
+            let kspec = schema.iter().find(|c| &c.name == kcol).ok_or_else(|| {
+                CoreError::Internal(format!(
+                    "key column {kcol:?} missing from schema of {:?}",
+                    ov.target_relation
+                ))
+            })?;
+            validate_json_value_for_col_type(
+                &key_vals[i],
+                &kspec.col_type,
+                kspec.nullable,
+                &format!("{}.key[{kcol}]", ov.target_relation),
+            )?;
+        }
+        if let Some(val) = &ov.value {
+            validate_json_value_for_col_type(
+                val,
+                &field_spec.col_type,
+                field_spec.nullable,
+                &format!("{}.{}", ov.target_relation, ov.field),
+            )?;
+        }
+
         let subj_json = canonical_json(&norm_subj)?;
         let full_key = override_composite_key(&ov.target_relation, &subj_json, &ov.field);
         let full_key_json = canonical_json(&full_key)?;
@@ -464,36 +562,38 @@ pub fn apply_overrides_in_tx(
             }
         }
         let reviewer = ov.reviewer.clone().or_else(|| req.reviewer.clone());
-        prepared.push((
-            ov.target_relation.clone(),
-            subj_json,
-            ov.field.clone(),
+        prepared.push(PreparedOverride {
+            target_relation: ov.target_relation.clone(),
+            subject_key_json: subj_json,
+            field: ov.field.clone(),
             full_key,
-            ov.value.clone(),
+            value: ov.value.clone(),
             reviewer,
-        ));
-    }
-
-    if !conflicts.is_empty() {
-        return Ok(WriteOverridesResult {
-            applied: 0,
-            deleted: 0,
-            conflicts,
-            rev: crate::schema::current_head_rev(tx)?,
-            unit_refs: BTreeMap::new(),
         });
     }
 
+    Ok((prepared, conflicts))
+}
+
+pub fn commit_prepared_overrides_in_tx(
+    tx: &Transaction<'_>,
+    prepared: Vec<PreparedOverride>,
+    rev: i64,
+) -> CoreResult<WriteOverridesResult> {
     let now = now_iso();
     let mut applied = 0usize;
     let mut deleted = 0usize;
     let mut unit_refs = BTreeMap::new();
 
-    for (rel, subj_json, field, full_key, val_opt, reviewer) in prepared {
-        let full_key_json = canonical_json(&full_key)?;
-        match val_opt {
+    for item in prepared {
+        let full_key_json = canonical_json(&item.full_key)?;
+        match item.value {
             Some(val) => {
-                let uref = make_unit_ref(&format!("_ov_{rel}"), &full_key_json, rev)?;
+                let uref = make_unit_ref(
+                    &format!("_ov_{}", item.target_relation),
+                    &full_key_json,
+                    rev,
+                )?;
                 let val_json = canonical_json(&val)?;
                 tx.execute(
                     "INSERT INTO overrides (target_relation, subject_key_json, field, value_json, unit_ref, reviewer, updated_rev, updated_at)
@@ -504,7 +604,16 @@ pub fn apply_overrides_in_tx(
                        reviewer = excluded.reviewer,
                        updated_rev = excluded.updated_rev,
                        updated_at = excluded.updated_at",
-                    rusqlite::params![&rel, &subj_json, &field, &val_json, &uref, &reviewer, rev, &now],
+                    rusqlite::params![
+                        &item.target_relation,
+                        &item.subject_key_json,
+                        &item.field,
+                        &val_json,
+                        &uref,
+                        &item.reviewer,
+                        rev,
+                        &now
+                    ],
                 )?;
                 unit_refs.insert(full_key_json, uref);
                 applied += 1;
@@ -512,7 +621,7 @@ pub fn apply_overrides_in_tx(
             None => {
                 tx.execute(
                     "DELETE FROM overrides WHERE target_relation = ?1 AND subject_key_json = ?2 AND field = ?3",
-                    rusqlite::params![&rel, &subj_json, &field],
+                    rusqlite::params![&item.target_relation, &item.subject_key_json, &item.field],
                 )?;
                 deleted += 1;
             }
@@ -533,19 +642,36 @@ pub fn write_overrides(
     req: &WriteOverridesRequest,
 ) -> CoreResult<WriteOverridesResult> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let rev = if req.overrides.is_empty() {
-        crate::schema::current_head_rev(&tx)?
-    } else {
-        bump_head_rev(&tx)?
-    };
-    let res = apply_overrides_in_tx(&tx, req, rev)?;
-    if res.conflicts.is_empty() {
-        tx.commit()?;
+    let (prepared, conflicts) = prepare_overrides_in_tx(&tx, req)?;
+    if !conflicts.is_empty() {
+        let rev = current_head_rev(&tx)?;
+        return Ok(WriteOverridesResult {
+            applied: 0,
+            deleted: 0,
+            conflicts,
+            rev,
+            unit_refs: BTreeMap::new(),
+        });
     }
+    if prepared.is_empty() {
+        let rev = current_head_rev(&tx)?;
+        return Ok(WriteOverridesResult {
+            applied: 0,
+            deleted: 0,
+            conflicts: Vec::new(),
+            rev,
+            unit_refs: BTreeMap::new(),
+        });
+    }
+    let rev = bump_head_rev(&tx)?;
+    let res = commit_prepared_overrides_in_tx(&tx, prepared, rev)?;
+    tx.commit()?;
     Ok(res)
 }
 
-pub fn normalize_citation_input(input: &CitationInput) -> CoreResult<(String, String, i64, String)> {
+pub fn normalize_citation_input(
+    input: &CitationInput,
+) -> CoreResult<(String, String, i64, String)> {
     let opts = CitationOptions {
         quote: input.quote.clone(),
         label: input.label.clone(),
@@ -614,7 +740,9 @@ pub fn normalize_citation_input(input: &CitationInput) -> CoreResult<(String, St
             let mut tagged = payload_obj.as_object().cloned().unwrap_or_default();
             tagged.insert("kind".into(), Value::String(input.kind.clone()));
             let loc: crate::identity::Location = serde_json::from_value(Value::Object(tagged))
-                .map_err(|e| CoreError::CitationMismatch(format!("invalid builtin location: {e}")))?;
+                .map_err(|e| {
+                    CoreError::CitationMismatch(format!("invalid builtin location: {e}"))
+                })?;
             citation_ref(&input.unit_ref, &loc, &opts)?
         }
     };
@@ -699,7 +827,10 @@ pub fn write_reviews_in_tx(
     Ok(reviews.len())
 }
 
-pub fn write_reviews(conn: &mut Connection, reviews: &[ReviewInput]) -> CoreResult<WriteReviewsResult> {
+pub fn write_reviews(
+    conn: &mut Connection,
+    reviews: &[ReviewInput],
+) -> CoreResult<WriteReviewsResult> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let rev = if reviews.is_empty() {
         crate::schema::current_head_rev(&tx)?

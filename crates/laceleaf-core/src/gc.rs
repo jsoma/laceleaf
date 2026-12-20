@@ -1,11 +1,12 @@
 use std::fs;
 use std::path::Path;
+use std::sync::Mutex;
 
 use rusqlite::{Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
 use crate::blobs::blob_abs_path;
-use crate::error::CoreResult;
+use crate::error::{CoreError, CoreResult};
 use crate::lock::GcLock;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -15,12 +16,21 @@ pub struct GcResult {
     pub reclaimed_blobs: usize,
 }
 
+fn lock_conn(conn: &Mutex<Connection>) -> CoreResult<std::sync::MutexGuard<'_, Connection>> {
+    conn.lock()
+        .map_err(|_| CoreError::Internal("sqlite connection mutex poisoned".into()))
+}
+
 /// Garbage-collect retired Parquet parts and unreferenced blobs.
 ///
 /// Acquires non-blocking `LOCK_EX | LOCK_NB` on `pins/gc.lock`. If any reader holds `LOCK_SH`,
-/// skips cleanly (`skipped_busy: true`). Unreferenced blob recheck and unlink are serialized
-/// inside SQLite `BEGIN IMMEDIATE` so a concurrent `put_blob` cannot race with deletion.
-pub fn gc(conn: &mut Connection, bucket_dir: &Path, gc_lock: &GcLock) -> CoreResult<GcResult> {
+/// skips cleanly (`skipped_busy: true`). Parquet unlinks run outside `conn_mutex`; unreferenced
+/// blob recheck and unlink run serialized inside SQLite `BEGIN IMMEDIATE` so `put_blob` cannot race.
+pub fn gc(
+    conn_mutex: &Mutex<Connection>,
+    bucket_dir: &Path,
+    gc_lock: &GcLock,
+) -> CoreResult<GcResult> {
     let Some(_exclusive_guard) = gc_lock.try_acquire_exclusive()? else {
         return Ok(GcResult {
             skipped_busy: true,
@@ -29,9 +39,10 @@ pub fn gc(conn: &mut Connection, bucket_dir: &Path, gc_lock: &GcLock) -> CoreRes
         });
     };
 
-    // 1. Reclaim retired Parquet parts listed in pending_reclaim.
+    // 1. Read pending_reclaim paths, unlink outside conn_mutex, then delete reclaimed rows.
     let mut reclaimed_parts = 0usize;
     let pending_paths: Vec<String> = {
+        let conn = lock_conn(conn_mutex)?;
         let mut stmt = conn.prepare("SELECT rel_path FROM pending_reclaim")?;
         let rows = stmt.query_map([], |r| r.get(0))?;
         rows.collect::<Result<Vec<_>, _>>()?
@@ -51,9 +62,13 @@ pub fn gc(conn: &mut Connection, bucket_dir: &Path, gc_lock: &GcLock) -> CoreRes
                 Err(e) => return Err(e.into()),
             }
         }
+        let mut conn = lock_conn(conn_mutex)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         for rel_path in removed {
-            tx.execute("DELETE FROM pending_reclaim WHERE rel_path = ?1", [rel_path])?;
+            tx.execute(
+                "DELETE FROM pending_reclaim WHERE rel_path = ?1",
+                [rel_path],
+            )?;
         }
         tx.commit()?;
     }
@@ -61,6 +76,7 @@ pub fn gc(conn: &mut Connection, bucket_dir: &Path, gc_lock: &GcLock) -> CoreRes
     // 2. Serialize unreferenced blob check + unlink inside BEGIN IMMEDIATE so put_blob cannot race.
     let mut reclaimed_blobs = 0usize;
     {
+        let mut conn = lock_conn(conn_mutex)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let dead_shas: Vec<String> = {
             let mut stmt = tx.prepare(

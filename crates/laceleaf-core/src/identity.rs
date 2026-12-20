@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
-use blake2::digest::{Update, VariableOutput};
 use blake2::Blake2bVar;
+use blake2::digest::{Update, VariableOutput};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
 use sha2::{Digest as Sha2Digest, Sha256};
@@ -38,7 +38,11 @@ pub fn format_py_float(x: f64) -> CoreResult<String> {
                 let zeros = "0".repeat(int_len - digits.len());
                 Ok(format!("{sign}{digits}{zeros}.0"))
             } else {
-                Ok(format!("{sign}{}.{}", &digits[..int_len], &digits[int_len..]))
+                Ok(format!(
+                    "{sign}{}.{}",
+                    &digits[..int_len],
+                    &digits[int_len..]
+                ))
             }
         } else {
             let zeros = "0".repeat((-e - 1) as usize);
@@ -89,7 +93,9 @@ fn write_py_number(n: &Number, out: &mut String) -> CoreResult<()> {
     } else if let Some(f) = n.as_f64() {
         out.push_str(&format_py_float(f)?);
     } else {
-        return Err(CoreError::InvalidArgument(format!("unsupported number: {n}")));
+        return Err(CoreError::InvalidArgument(format!(
+            "unsupported number: {n}"
+        )));
     }
     Ok(())
 }
@@ -275,53 +281,6 @@ pub fn text_span_quote_of(ranges: &[(usize, usize)], text: &str) -> CoreResult<S
         pieces.push(chars[s..e].iter().collect::<String>());
     }
     Ok(pieces.join(" "))
-}
-
-/// Normalized whitespace-collapsing quote search returning Unicode code-point `(start, end)` spans.
-pub fn find_normalized_spans(text: &str, quote: &str, case_sensitive: bool) -> Vec<(usize, usize)> {
-    let norm = |s: &str| -> Vec<(char, usize)> {
-        let mut out = Vec::new();
-        let mut prev_ws = true;
-        for (idx, ch) in s.chars().enumerate() {
-            if ch.is_whitespace() {
-                if !prev_ws {
-                    out.push((' ', idx));
-                    prev_ws = true;
-                }
-            } else {
-                if case_sensitive {
-                    out.push((ch, idx));
-                } else {
-                    for lc in ch.to_lowercase() {
-                        out.push((lc, idx));
-                    }
-                }
-                prev_ws = false;
-            }
-        }
-        if matches!(out.last(), Some((' ', _))) {
-            out.pop();
-        }
-        out
-    };
-    let hay = norm(text);
-    let needle: Vec<char> = norm(quote).into_iter().map(|(c, _)| c).collect();
-    if needle.is_empty() || needle.len() > hay.len() {
-        return Vec::new();
-    }
-    let mut hits = Vec::new();
-    for i in 0..=hay.len() - needle.len() {
-        if hay[i..i + needle.len()]
-            .iter()
-            .zip(needle.iter())
-            .all(|((hc, _), nc)| hc == nc)
-        {
-            let start = hay[i].1;
-            let end = hay[i + needle.len() - 1].1 + 1;
-            hits.push((start, end));
-        }
-    }
-    hits
 }
 
 /// Compute canonical citation ref matching `laceleaf.units.citation_model.citation_ref`.
@@ -524,8 +483,9 @@ pub fn location_from_fixture_args(kind: &str, args: &[Value]) -> CoreResult<Loca
                 ));
             }
             let f = |v: &Value| -> CoreResult<f64> {
-                v.as_f64()
-                    .ok_or_else(|| CoreError::InvalidArgument("Box coordinate must be number".into()))
+                v.as_f64().ok_or_else(|| {
+                    CoreError::InvalidArgument("Box coordinate must be number".into())
+                })
             };
             Ok(Location::Box {
                 x0: f(&args[0])?,
@@ -542,8 +502,9 @@ pub fn location_from_fixture_args(kind: &str, args: &[Value]) -> CoreResult<Loca
                 ));
             }
             let f = |v: &Value| -> CoreResult<f64> {
-                v.as_f64()
-                    .ok_or_else(|| CoreError::InvalidArgument("TimeRange bound must be number".into()))
+                v.as_f64().ok_or_else(|| {
+                    CoreError::InvalidArgument("TimeRange bound must be number".into())
+                })
             };
             Ok(Location::TimeRange {
                 t0: f(&args[0])?,
@@ -556,12 +517,12 @@ pub fn location_from_fixture_args(kind: &str, args: &[Value]) -> CoreResult<Loca
                     "OpaqueLocation args require [kind, version, payload]".into(),
                 ));
             }
-            let k = args[0]
-                .as_str()
-                .ok_or_else(|| CoreError::InvalidArgument("OpaqueLocation kind must be str".into()))?;
-            let v = args[1]
-                .as_i64()
-                .ok_or_else(|| CoreError::InvalidArgument("OpaqueLocation version must be int".into()))?;
+            let k = args[0].as_str().ok_or_else(|| {
+                CoreError::InvalidArgument("OpaqueLocation kind must be str".into())
+            })?;
+            let v = args[1].as_i64().ok_or_else(|| {
+                CoreError::InvalidArgument("OpaqueLocation version must be int".into())
+            })?;
             Ok(Location::OpaqueLocation {
                 kind: k.to_string(),
                 version: v,
@@ -582,28 +543,28 @@ pub fn handle_identity_op(req: &Value) -> CoreResult<Value> {
         .ok_or_else(|| CoreError::InvalidArgument("identity op requires 'category'".into()))?;
     match category {
         "digest" => {
-            let parts = req
-                .get("parts")
-                .and_then(|v| v.as_array())
-                .ok_or_else(|| CoreError::InvalidArgument("digest requires 'parts' array".into()))?;
+            let parts = req.get("parts").and_then(|v| v.as_array()).ok_or_else(|| {
+                CoreError::InvalidArgument("digest requires 'parts' array".into())
+            })?;
             let size = req.get("size").and_then(|v| v.as_u64()).unwrap_or(8) as usize;
             let result = digest(parts, size)?;
             Ok(serde_json::json!({ "result": result }))
         }
         "row_hash" => {
-            let row = req
-                .get("row")
-                .and_then(|v| v.as_object())
-                .ok_or_else(|| CoreError::InvalidArgument("row_hash requires 'row' object".into()))?;
+            let row = req.get("row").and_then(|v| v.as_object()).ok_or_else(|| {
+                CoreError::InvalidArgument("row_hash requires 'row' object".into())
+            })?;
             let cols: Vec<String> = req
                 .get("columns")
                 .and_then(|v| v.as_array())
-                .ok_or_else(|| CoreError::InvalidArgument("row_hash requires 'columns' array".into()))?
+                .ok_or_else(|| {
+                    CoreError::InvalidArgument("row_hash requires 'columns' array".into())
+                })?
                 .iter()
                 .map(|v| {
-                    v.as_str()
-                        .map(String::from)
-                        .ok_or_else(|| CoreError::InvalidArgument("column name must be string".into()))
+                    v.as_str().map(String::from).ok_or_else(|| {
+                        CoreError::InvalidArgument("column name must be string".into())
+                    })
                 })
                 .collect::<CoreResult<_>>()?;
             let result = row_hash(row, &cols)?;
@@ -618,10 +579,9 @@ pub fn handle_identity_op(req: &Value) -> CoreResult<Value> {
                 .get("kind")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| CoreError::InvalidArgument("citation_ref requires 'kind'".into()))?;
-            let args = req
-                .get("args")
-                .and_then(|v| v.as_array())
-                .ok_or_else(|| CoreError::InvalidArgument("citation_ref requires 'args' array".into()))?;
+            let args = req.get("args").and_then(|v| v.as_array()).ok_or_else(|| {
+                CoreError::InvalidArgument("citation_ref requires 'args' array".into())
+            })?;
             let opts: CitationOptions = match req.get("options") {
                 Some(o) => serde_json::from_value(o.clone())?,
                 None => CitationOptions::default(),
@@ -662,8 +622,8 @@ mod tests {
     fn golden_identity_v2_vectors() {
         let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let fixture_path = manifest_dir.join("../../tests/fixtures/identity_v2.json");
-        let raw = std::fs::read_to_string(&fixture_path)
-            .expect("read tests/fixtures/identity_v2.json");
+        let raw =
+            std::fs::read_to_string(&fixture_path).expect("read tests/fixtures/identity_v2.json");
         let v: Value = serde_json::from_str(&raw).expect("parse fixture json");
 
         for case in v["digest"].as_array().unwrap() {
