@@ -8,3 +8,6 @@ __pycache__/
 dist/
 build/
 /tmp/
+
+# Rust build artifacts
+/target/

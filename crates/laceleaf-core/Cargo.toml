@@ -1,0 +1,28 @@
+[package]
+name = "laceleaf-core"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Shared Rust core for Laceleaf Option B buckets (SQLite WAL + Parquet + blobs)"
+
+[features]
+default = []
+query = ["dep:duckdb"]
+
+[dependencies]
+arrow = { version = "60", default-features = false, features = ["ipc", "ffi", "prettyprint"] }
+blake2 = "0.10"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+duckdb = { version = "1.20001.0", default-features = false, features = ["bundled", "parquet", "vtab-arrow"], optional = true }
+hex = "0.4"
+libc = "0.2"
+parquet = { version = "60.2", default-features = false, features = ["arrow", "zstd", "snap"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"
