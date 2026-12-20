@@ -236,7 +236,11 @@ function liveClient(base) {
           onProgress(jobState.progress, jobState);
         }
       };
-      const onAbort = () => { this.cancelJob(jobId).catch(() => {}); };
+      let aborted = false;
+      const onAbort = () => {
+        aborted = true;
+        this.cancelJob(jobId).catch(() => {});
+      };
       if (signal) {
         if (signal.aborted) onAbort();
         else signal.addEventListener("abort", onAbort, { once: true });
@@ -244,7 +248,7 @@ function liveClient(base) {
       try {
         emit(current);
         while (current.status === "queued" || current.status === "running") {
-          await sleep(pollMs, signal);
+          await sleep(pollMs, aborted ? undefined : signal);
           current = await this.job(jobId);
           emit(current);
         }

@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     from ..bucket import Bucket
 
 _MAX_BOUNDARY_LEN = 200
-_MAX_FILENAME_LEN = 200
+_MAX_FILENAME_BYTES = 200
 _TRUE_VALUES = frozenset({"1", "true", "yes"})
 _FALSE_VALUES = frozenset({"0", "false", "no", ""})
 _PARAM_RE = re.compile(
@@ -121,14 +121,28 @@ def _parse_part_headers(raw_headers: bytes) -> tuple[str, str | None, str | None
     return name, filename, headers.get("content-type")
 
 
+def _is_boundary_end(body: bytes, pos: int) -> bool:
+    if body[pos : pos + 2] == b"--":
+        return True
+    n = len(body)
+    while pos < n and body[pos] in (32, 9):
+        pos += 1
+    return body[pos : pos + 2] == b"\r\n" or body[pos : pos + 1] == b"\n"
+
+
 def _find_opening_boundary(body: bytes, delim: bytes) -> int:
-    if body.startswith(delim):
+    if body.startswith(delim) and _is_boundary_end(body, len(delim)):
         return len(delim)
-    for prefix in (b"\r\n", b"\n"):
-        idx = body.find(prefix + delim)
-        if idx >= 0:
-            return idx + len(prefix) + len(delim)
-    raise LaceleafError("invalid_argument", "multipart body does not contain opening boundary")
+    lf_delim = b"\n" + delim
+    search = 0
+    while True:
+        idx = body.find(lf_delim, search)
+        if idx < 0:
+            raise LaceleafError("invalid_argument", "multipart body does not contain opening boundary")
+        delim_end = idx + len(lf_delim)
+        if _is_boundary_end(body, delim_end):
+            return delim_end
+        search = idx + 1
 
 
 def _consume_boundary_eol(body: bytes, pos: int) -> int:
@@ -153,13 +167,18 @@ def _find_header_split(body: bytes, pos: int) -> tuple[bytes, int]:
 
 
 def _find_next_boundary(body: bytes, body_start: int, delim: bytes) -> tuple[int, int]:
-    idx = body.find(b"\r\n" + delim, body_start)
-    if idx >= 0:
-        return idx, 2
-    idx = body.find(b"\n" + delim, body_start)
-    if idx >= 0:
-        return idx, 1
-    raise LaceleafError("invalid_argument", "multipart body is missing closing boundary")
+    lf_delim = b"\n" + delim
+    search = body_start
+    while True:
+        idx = body.find(lf_delim, search)
+        if idx < 0:
+            raise LaceleafError("invalid_argument", "multipart body is missing closing boundary")
+        delim_end = idx + len(lf_delim)
+        if _is_boundary_end(body, delim_end):
+            if idx > body_start and body[idx - 1] == 13:
+                return idx - 1, 2
+            return idx, 1
+        search = idx + 1
 
 
 def parse_multipart(content_type: str, body: bytes) -> list[MultipartPart]:
@@ -186,6 +205,13 @@ def parse_multipart(content_type: str, body: bytes) -> list[MultipartPart]:
     return parts
 
 
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    return raw[:max_bytes].decode("utf-8", errors="ignore")
+
+
 def sanitize_upload_filename(raw_name: str | None) -> str:
     """Validate and sanitize an uploaded filename, rejecting path traversal."""
     if raw_name is None:
@@ -201,10 +227,12 @@ def sanitize_upload_filename(raw_name: str | None) -> str:
     cleaned = base.lstrip(".")
     if base in ("", ".", "..") or not cleaned:
         raise LaceleafError("invalid_argument", f"invalid uploaded filename: {raw_name!r}")
-    if len(cleaned) > _MAX_FILENAME_LEN:
+    if len(cleaned.encode("utf-8")) > _MAX_FILENAME_BYTES:
         p = Path(cleaned)
-        suffix = p.suffix[:32]
-        cleaned = f"{p.stem[: max(1, _MAX_FILENAME_LEN - len(suffix))]}{suffix}"
+        suffix = _truncate_utf8(p.suffix, 32)
+        stem_budget = max(1, _MAX_FILENAME_BYTES - len(suffix.encode("utf-8")))
+        stem = _truncate_utf8(p.stem, stem_budget) or "upload"
+        cleaned = f"{stem}{suffix}"
     return cleaned
 
 
@@ -218,7 +246,10 @@ def _dedupe_filename(name: str, seen_lower: set[str]) -> str:
     suffix = p.suffix
     idx = 2
     while True:
-        candidate = f"{stem}_{idx}{suffix}"
+        tag = f"_{idx}{suffix}"
+        stem_budget = max(1, _MAX_FILENAME_BYTES - len(tag.encode("utf-8")))
+        trimmed_stem = _truncate_utf8(stem, stem_budget) or "upload"
+        candidate = f"{trimmed_stem}{tag}"
         if candidate.lower() not in seen_lower:
             seen_lower.add(candidate.lower())
             return candidate

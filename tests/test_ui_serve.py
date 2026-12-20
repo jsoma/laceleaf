@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import dataclasses
 import io
 import json
 import os
@@ -884,4 +885,179 @@ window.__result = out;
         assert res["cancelled"]["threw"] is True
         assert res["cancelled"]["code"] == "cancelled"
 
+    b.close()
+
+
+# ---------------------------------------------------------------------------
+# 5. Targeted regression tests for adversarial findings
+# ---------------------------------------------------------------------------
+
+
+def test_csv_export_rejects_internal_relations(tmp_path: Path) -> None:
+    b = laceleaf.open(tmp_path / "b.bucket", create=True)
+    src = tmp_path / "sample.txt"
+    src.write_text("hello world", encoding="utf-8")
+    b.add_files("docs", [src])
+
+    for internal in ("_files__docs", "_probe__docs", "_file_meta__docs", "sub._hidden"):
+        r_get = dispatch(b, "GET", "/laceleaf/export", f"table={internal}")
+        assert r_get is not None and r_get.status == 400
+        assert json.loads(r_get.to_bytes())["error"]["code"] == "invalid_argument"
+
+        r_post = dispatch(
+            b,
+            "POST",
+            "/laceleaf/export",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"table": internal}).encode("utf-8"),
+        )
+        assert r_post is not None and r_post.status == 400
+        assert json.loads(r_post.to_bytes())["error"]["code"] == "invalid_argument"
+
+    r_missing = dispatch(b, "GET", "/laceleaf/export", "table=does_not_exist")
+    assert r_missing is not None and r_missing.status == 404
+    assert json.loads(r_missing.to_bytes())["error"]["code"] == "not_found"
+
+    r_pub = dispatch(b, "GET", "/laceleaf/export", "table=docs")
+    assert r_pub is not None and r_pub.status == 200
+    rows = _parse_csv(r_pub.to_bytes())
+    assert "source_path" not in rows[0]
+    b.close()
+
+
+def test_action_runner_dataclass_with_event_unserializable_and_retention_cap(tmp_path: Path) -> None:
+    b = laceleaf.open(tmp_path / "b.bucket", create=True)
+
+    @dataclasses.dataclass
+    class _WithLock:
+        label: str
+        ev: threading.Event
+        cyclic: list[Any]
+
+    class _BrokenToDict:
+        def to_dict(self) -> dict[str, Any]:
+            raise RuntimeError("bad serialize")
+
+    def returns_dataclass(bucket: laceleaf.Bucket, params: dict[str, Any]) -> _WithLock:
+        cyc: list[Any] = [1]
+        cyc.append(cyc)
+        return _WithLock(label="ok", ev=threading.Event(), cyclic=cyc)
+
+    def returns_broken(bucket: laceleaf.Bucket, params: dict[str, Any]) -> _BrokenToDict:
+        return _BrokenToDict()
+
+    def quick_ok(bucket: laceleaf.Bucket, params: dict[str, Any]) -> dict[str, int]:
+        return {"n": int(params.get("n", 0))}
+
+    runner = ActionRunner(
+        b,
+        {"dc": returns_dataclass, "broken": returns_broken, "ok": quick_ok},
+        max_jobs=3,
+    )
+
+    dc_job = runner.wait(runner.start("dc")["job_id"], timeout=5)
+    assert dc_job is not None and dc_job["status"] == "done"
+    assert dc_job["result"]["label"] == "ok"
+    assert dc_job["result"]["cyclic"] == [1, "<cycle>"]
+
+    broken_job = runner.wait(runner.start("broken")["job_id"], timeout=5)
+    assert broken_job is not None and broken_job["status"] == "error"
+    assert broken_job["error"] is not None and "bad serialize" in broken_job["error"]
+
+    # Run additional jobs to verify completed-job retention cap
+    last_ids: list[str] = []
+    for idx in range(5):
+        jid = runner.start("ok", {"n": idx})["job_id"]
+        fin = runner.wait(jid, timeout=5)
+        assert fin is not None and fin["status"] == "done"
+        last_ids.append(jid)
+
+    retained = runner.list_jobs()
+    assert len(retained) == 3
+    assert [j["job_id"] for j in retained] == last_ids[-3:]
+    b.close()
+
+
+@needs_node
+def test_client_run_action_abort_throttles_polling_in_node() -> None:
+    client_url = (ASSETS_DIR / "laceleaf-client.js").as_uri()
+    script = f"""
+import assert from "node:assert/strict";
+import {{ connect }} from {json.dumps(client_url)};
+
+let polls = 0;
+let cancelAt = null;
+let cancelCalls = 0;
+
+globalThis.fetch = async (url, init = {{}}) => {{
+  const href = String(url);
+  if (href.endsWith("/actions/slow")) {{
+    return {{ ok: true, status: 202, async json() {{ return {{ job_id: "j1", action: "slow", status: "running", progress: null }}; }} }};
+  }}
+  if (href.endsWith("/jobs/j1/cancel")) {{
+    cancelCalls += 1;
+    cancelAt = Date.now();
+    return {{ ok: true, status: 200, async json() {{ return {{ job_id: "j1", action: "slow", status: "running", progress: null }}; }} }};
+  }}
+  if (href.endsWith("/jobs/j1")) {{
+    polls += 1;
+    const done = cancelAt !== null && (Date.now() - cancelAt) >= 240;
+    const status = done ? "cancelled" : "running";
+    return {{ ok: true, status: 200, async json() {{ return {{ job_id: "j1", action: "slow", status, progress: null }}; }} }};
+  }}
+  return {{ ok: false, status: 404, async json() {{ return {{}}; }} }};
+}};
+
+const client = await connect("https://example.test/laceleaf", {{ kind: "live" }});
+const ctrl = new AbortController();
+setTimeout(() => ctrl.abort(), 30);
+
+let caught = null;
+try {{
+  await client.runAction("slow", {{}}, {{ pollMs: 60, signal: ctrl.signal }});
+}} catch (err) {{
+  caught = err;
+}}
+assert.ok(caught && caught.code === "cancelled", `expected cancelled error, got ${{caught}}`);
+assert.equal(cancelCalls, 1);
+assert.ok(polls >= 2 && polls <= 12, `expected throttled polls between 2 and 12, got ${{polls}}`);
+console.log("ok");
+"""
+    proc = subprocess.run([NODE, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "ok"
+
+
+def test_upload_boundary_prefix_mixed_eol_and_long_emoji_filename(tmp_path: Path) -> None:
+    b = laceleaf.open(tmp_path / "b.bucket", create=True)
+    boundary = "----LLBound99"
+    b_bytes = boundary.encode("ascii")
+    # Body contains a fake boundary prefix (`\r\n--<boundary>extra\r\n`) that must NOT split the part.
+    tricky_bytes = b"HEAD\r\n--" + b_bytes + b"extra\r\nMIDDLE\n--" + b_bytes + b"more\nTAIL"
+    emoji_name = ("\U0001f525" * 100) + ".txt"
+    assert len(emoji_name.encode("utf-8")) > 255
+
+    # Deliberately mix LF and CRLF boundaries across parts.
+    raw_body = (
+        b"--" + b_bytes + b"\n"
+        + b'Content-Disposition: form-data; name="files"; filename="tricky.bin"\n'
+        + b"Content-Type: application/octet-stream\n\n"
+        + tricky_bytes
+        + b"\n--" + b_bytes + b"\r\n"
+        + f'Content-Disposition: form-data; name="files"; filename="{emoji_name}"\r\n'.encode()
+        + b"Content-Type: text/plain\r\n\r\n"
+        + b"emoji-payload"
+        + b"\r\n--" + b_bytes + b"--\r\n"
+    )
+    ct = f"multipart/form-data; boundary={boundary}"
+    resp = dispatch(b, "POST", "/laceleaf/upload", headers={"Content-Type": ct}, body=raw_body, allow_upload=True)
+    assert resp is not None and resp.status == 200
+    payload = json.loads(resp.to_bytes())
+    assert payload["count"] == 2
+    assert payload["added"][0] == "tricky.bin"
+    stored_emoji_name = payload["added"][1]
+    assert stored_emoji_name.endswith(".txt")
+    assert len(stored_emoji_name.encode("utf-8")) <= 200
+    assert b.file_path("files", "tricky.bin").read_bytes() == tricky_bytes
+    assert b.file_path("files", stored_emoji_name).read_bytes() == b"emoji-payload"
     b.close()

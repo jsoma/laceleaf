@@ -57,6 +57,10 @@ _STATIC_MIME_TYPES: dict[str, str] = {
 }
 
 
+_MAX_RETAINED_JOBS = 200
+_TERMINAL_STATUSES = frozenset({"done", "error", "cancelled"})
+
+
 class _CancelEvent(threading.Event):
     """Cancellation token passed as `stop` to action callables."""
 
@@ -69,25 +73,33 @@ def _utc_now() -> str:
     return datetime.datetime.now(datetime.UTC).isoformat()
 
 
-def _json_safe(value: Any) -> Any:
+def _json_safe(value: Any, _seen: set[int] | None = None) -> Any:
     if value is None or isinstance(value, (bool, int, str)):
-        out: Any = value
-    elif isinstance(value, float):
-        out = value if math.isfinite(value) else None
-    elif isinstance(value, Path):
-        out = str(value)
-    elif isinstance(value, (datetime.datetime, datetime.date, datetime.time)):
-        out = value.isoformat()
-    elif isinstance(value, Mapping):
-        out = {str(k): _json_safe(v) for k, v in value.items()}
-    elif isinstance(value, (list, tuple)):
-        out = [_json_safe(v) for v in value]
-    elif callable(getattr(value, "to_dict", None)):
-        out = _json_safe(value.to_dict())
-    elif dataclasses.is_dataclass(value) and not isinstance(value, type):
-        out = _json_safe(dataclasses.asdict(value))
-    else:
-        out = str(value)
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, (datetime.datetime, datetime.date, datetime.time)):
+        return value.isoformat()
+    seen = set() if _seen is None else _seen
+    obj_id = id(value)
+    if obj_id in seen:
+        return "<cycle>"
+    seen.add(obj_id)
+    try:
+        if isinstance(value, Mapping):
+            out: Any = {str(k): _json_safe(v, seen) for k, v in value.items()}
+        elif isinstance(value, (list, tuple)):
+            out = [_json_safe(v, seen) for v in value]
+        elif callable(getattr(value, "to_dict", None)):
+            out = _json_safe(value.to_dict(), seen)
+        elif dataclasses.is_dataclass(value) and not isinstance(value, type):
+            out = {f.name: _json_safe(getattr(value, f.name), seen) for f in dataclasses.fields(value)}
+        else:
+            out = str(value)
+    finally:
+        seen.discard(obj_id)
     return out
 
 
@@ -206,8 +218,11 @@ class ActionRunner:
         self,
         bucket: Bucket,
         actions: Mapping[str, Callable[..., Any]] | None = None,
+        *,
+        max_jobs: int = _MAX_RETAINED_JOBS,
     ) -> None:
         self.bucket = bucket
+        self._max_jobs = max(1, int(max_jobs))
         self._actions: dict[str, Callable[..., Any]] = {}
         for name, fn in (actions or {}).items():
             if not isinstance(name, str) or not name.strip() or "/" in name or "\\" in name:
@@ -219,6 +234,20 @@ class ActionRunner:
         self._run_lock = threading.Lock()
         self._jobs: dict[str, _JobRecord] = {}
         self._job_order: list[str] = []
+
+    def _prune_completed_locked(self) -> None:
+        if len(self._job_order) <= self._max_jobs:
+            return
+        excess = len(self._job_order) - self._max_jobs
+        kept: list[str] = []
+        for jid in self._job_order:
+            job = self._jobs.get(jid)
+            if excess > 0 and job is not None and job.status in _TERMINAL_STATUSES:
+                self._jobs.pop(jid, None)
+                excess -= 1
+            else:
+                kept.append(jid)
+        self._job_order = kept
 
     def action_specs(self) -> list[dict[str, str]]:
         return [{"name": name, "doc": inspect.getdoc(fn) or ""} for name, fn in sorted(self._actions.items())]
@@ -245,6 +274,7 @@ class ActionRunner:
         with self._state_lock:
             self._jobs[job.job_id] = job
             self._job_order.append(job.job_id)
+            self._prune_completed_locked()
             snapshot = job.to_dict()
 
         worker = threading.Thread(
@@ -266,16 +296,22 @@ class ActionRunner:
 
         try:
             with self._run_lock:
+                if job.stop.is_set():
+                    self._finish_job(job, status="cancelled")
+                    return
                 with self._state_lock:
                     if job.stop.is_set():
-                        job.status = "cancelled"
-                        job.finished_at = job.finished_at or _utc_now()
-                        job.revision = self._safe_revision()
-                        return
-                    job.status = "running"
-                    job.started_at = _utc_now()
+                        cancelled_early = True
+                    else:
+                        cancelled_early = False
+                        job.status = "running"
+                        job.started_at = _utc_now()
+                if cancelled_early:
+                    self._finish_job(job, status="cancelled")
+                    return
                 try:
                     raw_result = _invoke_action(fn, self.bucket, params, on_progress, job.stop)
+                    safe_result = _json_safe(raw_result)
                 except Stop:
                     self._finish_job(job, status="cancelled")
                     return
@@ -289,7 +325,7 @@ class ActionRunner:
                 self._finish_job(
                     job,
                     status="cancelled" if job.stop.is_set() else "done",
-                    result=_json_safe(raw_result),
+                    result=safe_result,
                 )
         finally:
             job.done_event.set()
@@ -311,8 +347,9 @@ class ActionRunner:
                 job.result = result
             if error is not None:
                 job.error = error
-            job.finished_at = _utc_now()
+            job.finished_at = job.finished_at or _utc_now()
             job.revision = rev
+            self._prune_completed_locked()
 
     def get(self, job_id: str) -> dict[str, Any] | None:
         with self._state_lock:

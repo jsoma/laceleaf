@@ -1402,12 +1402,16 @@ def _validate_query_timeout(query_timeout: float) -> tuple[float | None, Respons
     return float(query_timeout), None
 
 
-def _table_export_sql(table: str) -> str:
+def _table_export_sql(bucket: Bucket, table: str) -> str:
     parse_relation_name(table)
+    if is_internal_name(table) or any(seg.startswith("_") for seg in table.split(".")):
+        raise LaceleafError("invalid_argument", f"cannot export internal relation {table!r}")
+    if table not in bucket.names():
+        raise LaceleafError("not_found", f"unknown relation: {table!r}")
     return f"SELECT * FROM {duckdb_ref(table)}"
 
 
-def _resolve_export_query(data: Mapping[str, Any]) -> tuple[str, list[Any] | dict[str, Any] | None]:
+def _resolve_export_query(bucket: Bucket, data: Mapping[str, Any]) -> tuple[str, list[Any] | dict[str, Any] | None]:
     raw_sql = data.get("sql")
     raw_table = data.get("table")
     has_sql = raw_sql is not None
@@ -1422,7 +1426,7 @@ def _resolve_export_query(data: Mapping[str, Any]) -> tuple[str, list[Any] | dic
             raise LaceleafError("invalid_argument", "table must be a non-empty string")
         if raw_params is not None:
             raise LaceleafError("invalid_argument", "params cannot be used with table export")
-        return _table_export_sql(raw_table.strip()), None
+        return _table_export_sql(bucket, raw_table.strip()), None
     if not isinstance(raw_sql, str) or not raw_sql.strip():
         raise LaceleafError("invalid_argument", "sql must be a non-empty string")
     if raw_params is not None and not isinstance(raw_params, (list, dict)):
@@ -1431,12 +1435,14 @@ def _resolve_export_query(data: Mapping[str, Any]) -> tuple[str, list[Any] | dic
 
 
 def _parse_export_sql_or_table(
+    bucket: Bucket,
     data: Mapping[str, Any],
 ) -> tuple[tuple[str, list[Any] | dict[str, Any] | None] | None, Response | None]:
     try:
-        return _resolve_export_query(data), None
+        return _resolve_export_query(bucket, data), None
     except LaceleafError as exc:
-        return None, _no_store_error(400, exc.code, exc.message)
+        status, code = _error_status_and_code(exc)
+        return None, _no_store_error(status, code, exc.message)
 
 
 def _parse_export_options(data: Mapping[str, Any]) -> tuple[tuple[int, str] | None, Response | None]:
@@ -1467,7 +1473,7 @@ def _handle_export_post(
     if err is not None:
         return err
     assert data is not None
-    target, target_err = _parse_export_sql_or_table(data)
+    target, target_err = _parse_export_sql_or_table(bucket, data)
     if target_err is not None:
         return target_err
     assert target is not None
@@ -1499,11 +1505,12 @@ def _handle_export_get(
     if not table:
         return _no_store_error(400, "invalid_argument", "table query parameter is required")
     try:
-        sql_text = _table_export_sql(table)
+        sql_text = _table_export_sql(bucket, table)
         limit = _parse_int_param(qs, "limit", default=_DEFAULT_EXPORT_LIMIT, low=_MIN_EXPORT_LIMIT, high=_MAX_EXPORT_LIMIT)
         assert limit is not None
     except LaceleafError as exc:
-        return _no_store_error(400, exc.code, exc.message)
+        status, code = _error_status_and_code(exc)
+        return _no_store_error(status, code, exc.message)
     filename = _sanitize_csv_filename(_query_one(qs, "filename"))
     result, exec_err = _execute_offline_select(bucket, sql_text, None, limit, timeout_s)
     if exec_err is not None:
