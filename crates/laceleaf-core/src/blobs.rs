@@ -28,6 +28,25 @@ pub struct SyncFolderResult {
     pub removed: usize,
     pub unchanged: usize,
     pub rev: i64,
+    /// Every added, updated or removed file, in path order. A removed file carries its last `unit_ref`/`sha256`.
+    pub changes: Vec<FileChange>,
+    /// Entries left out of the sync: broken symlinks, symlink cycles, sockets, devices and FIFOs.
+    pub skipped: Vec<SkippedPath>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileChange {
+    pub path: String,
+    /// `added`, `updated` or `removed`.
+    pub change: String,
+    pub unit_ref: String,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkippedPath {
+    pub path: String,
+    pub reason: String,
 }
 
 pub fn blob_rel_path(sha256: &str) -> CoreResult<String> {
@@ -161,26 +180,45 @@ pub fn read_blob(bucket_dir: &Path, sha256: &str) -> CoreResult<Vec<u8>> {
     Ok(fs::read(path)?)
 }
 
+fn rel_str(root: &Path, path: &Path) -> CoreResult<String> {
+    let rel = path.strip_prefix(root).map_err(|e| CoreError::Internal(e.to_string()))?;
+    Ok(rel
+        .to_str()
+        .ok_or_else(|| CoreError::InvalidArgument("non-UTF-8 file path".into()))?
+        .replace('\\', "/"))
+}
+
+/// Regular files under `dir`, following symlinks to files and directories. A directory is entered once per
+/// canonical path, so a link back up the tree is reported as a cycle instead of recursing forever.
 fn collect_folder_files(
     root: &Path,
     dir: &Path,
+    visited: &mut BTreeSet<PathBuf>,
     out: &mut BTreeMap<String, PathBuf>,
+    skipped: &mut Vec<SkippedPath>,
 ) -> CoreResult<()> {
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
+    if !visited.insert(fs::canonicalize(dir)?) {
+        skipped.push(SkippedPath { path: rel_str(root, dir)?, reason: "directory already synced through another path (symlink cycle or second link)".into() });
+        return Ok(());
+    }
+    let mut entries = fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
         let path = entry.path();
-        let meta = fs::symlink_metadata(&path)?;
+        let meta = match fs::metadata(&path) {
+            Ok(m) => m,
+            Err(e) if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) => {
+                skipped.push(SkippedPath { path: rel_str(root, &path)?, reason: format!("broken symlink: {e}") });
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
         if meta.is_dir() {
-            collect_folder_files(root, &path, out)?;
+            collect_folder_files(root, &path, visited, out, skipped)?;
         } else if meta.is_file() {
-            let rel = path
-                .strip_prefix(root)
-                .map_err(|e| CoreError::Internal(e.to_string()))?;
-            let rel_str = rel
-                .to_str()
-                .ok_or_else(|| CoreError::InvalidArgument("non-UTF-8 file path".into()))?
-                .replace('\\', "/");
-            out.insert(rel_str, path);
+            out.insert(rel_str(root, &path)?, path);
+        } else {
+            skipped.push(SkippedPath { path: rel_str(root, &path)?, reason: "not a regular file".into() });
         }
     }
     Ok(())
@@ -204,7 +242,8 @@ pub fn sync_folder(
         )));
     }
     let mut disk_files = BTreeMap::new();
-    collect_folder_files(folder, folder, &mut disk_files)?;
+    let mut skipped = Vec::new();
+    collect_folder_files(folder, folder, &mut BTreeSet::new(), &mut disk_files, &mut skipped)?;
 
     // Short read-only lookup of existing file hashes outside disk I/O.
     let existing_shas: BTreeMap<String, String> = {
@@ -266,15 +305,16 @@ pub fn sync_folder(
         }
     };
 
-    let mut existing: BTreeMap<String, String> = BTreeMap::new();
+    let mut existing: BTreeMap<String, (String, String)> = BTreeMap::new();
     {
-        let mut stmt = tx.prepare("SELECT path, sha256 FROM files")?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut stmt = tx.prepare("SELECT path, sha256, unit_ref FROM files")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
         for row in rows {
-            let (p, s) = row?;
-            existing.insert(p, s);
+            let (p, s, u) = row?;
+            existing.insert(p, (s, u));
         }
     }
+    let mut changes = Vec::new();
 
     let now = now_iso();
     let mut seen: BTreeSet<String> = unchanged_paths.clone();
@@ -289,8 +329,15 @@ pub fn sync_folder(
             "INSERT OR IGNORE INTO blobs (sha256, size_bytes, mime, created_at) VALUES (?1, ?2, NULL, ?3)",
             rusqlite::params![&sha, size_bytes, &now],
         )?;
-        match existing.get(&rel_path) {
+        let change = |kind: &str| FileChange {
+            path: rel_path.clone(),
+            change: kind.into(),
+            unit_ref: unit_ref.clone(),
+            sha256: sha.clone(),
+        };
+        match existing.get(&rel_path).map(|(s, _)| s) {
             None => {
+                changes.push(change("added"));
                 tx.execute(
                     "INSERT INTO files (path, sha256, size_bytes, mtime_ns, unit_ref) VALUES (?1, ?2, ?3, ?4, ?5)",
                     rusqlite::params![&rel_path, &sha, size_bytes, mtime_ns, &unit_ref],
@@ -298,6 +345,7 @@ pub fn sync_folder(
                 added += 1;
             }
             Some(old_sha) if old_sha != &sha => {
+                changes.push(change("updated"));
                 tx.execute(
                     "UPDATE files SET sha256 = ?2, size_bytes = ?3, mtime_ns = ?4, unit_ref = ?5 WHERE path = ?1",
                     rusqlite::params![&rel_path, &sha, size_bytes, mtime_ns, &unit_ref],
@@ -311,12 +359,19 @@ pub fn sync_folder(
     }
 
     let mut removed = 0usize;
-    for old_path in existing.keys() {
+    for (old_path, (old_sha, old_unit)) in &existing {
         if !seen.contains(old_path) {
             tx.execute("DELETE FROM files WHERE path = ?1", [old_path])?;
             removed += 1;
+            changes.push(FileChange {
+                path: old_path.clone(),
+                change: "removed".into(),
+                unit_ref: old_unit.clone(),
+                sha256: old_sha.clone(),
+            });
         }
     }
+    changes.sort_by(|a, b| a.path.cmp(&b.path));
 
     let rev = if added > 0 || updated > 0 || removed > 0 {
         bump_head_rev(&tx)?
@@ -331,5 +386,7 @@ pub fn sync_folder(
         removed,
         unchanged,
         rev,
+        changes,
+        skipped,
     })
 }
