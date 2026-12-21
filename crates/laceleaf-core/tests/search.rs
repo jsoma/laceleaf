@@ -435,3 +435,408 @@ fn search_read_only_saved_view_and_validation_guards() {
     );
     assert_eq!(vec["hits"][0]["key"], json!([20]));
 }
+
+#[test]
+fn cjk_quoted_phrase_excludes_non_contiguous_and_handles_dotted_i() {
+    let td = tempfile::tempdir().unwrap();
+    let b = Bucket::open(td.path()).unwrap();
+
+    call(
+        &b,
+        json!({
+            "op": "define_relation",
+            "name": "caps",
+            "kind": "bulk",
+            "key_cols": ["id"],
+            "schema": [
+                {"name": "id", "type": "BIGINT", "nullable": false},
+                {"name": "caption", "type": "VARCHAR", "nullable": false},
+                {"name": "emb", "type": "FLOAT[]", "nullable": false}
+            ]
+        }),
+    );
+    let r2 = "İ東京都";
+    call(
+        &b,
+        json!({
+            "op": "commit_bulk_parquet",
+            "relation": "caps",
+            "replaced_unit_ids": ["u0", "u1", "u2", "u3"],
+            "rows": [
+                {"id": 0, "caption": "東京都", "emb": [1.0, 0.0], "_ll_unit_id": "u0"},
+                {"id": 1, "caption": "東京X京都", "emb": [0.9, 0.1], "_ll_unit_id": "u1"},
+                {"id": 2, "caption": r2, "emb": [0.8, 0.2], "_ll_unit_id": "u2"},
+                {"id": 3, "caption": "Alice", "emb": [0.0, 1.0], "_ll_unit_id": "u3"}
+            ]
+        }),
+    );
+    call(
+        &b,
+        json!({
+            "op": "build_fts_index",
+            "index_name": "caps_cjk",
+            "relation": "caps",
+            "key_cols": ["id"],
+            "text_cols": ["caption"],
+            "tokenizer": "cjk"
+        }),
+    );
+
+    // Quoted "東京都" must NOT return "東京X京都" (id 1), and must return exact span [1, 4) on "İ東京都" (id 2).
+    let q_res = call(
+        &b,
+        json!({"op": "search_fts", "index_name": "caps_cjk", "query": "\"東京都\"", "limit": 2}),
+    );
+    let hits = q_res["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 2, "expected only ids 0 and 2, got {hits:?}");
+    let mut keys: Vec<i64> = hits.iter().map(|h| h["key"][0].as_i64().unwrap()).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, vec![0, 2]);
+    let hit2 = hits.iter().find(|h| h["key"] == json!([2])).unwrap();
+    let m2 = &hit2["matches"][0];
+    let s2 = m2["start"].as_u64().unwrap() as usize;
+    let e2 = m2["end"].as_u64().unwrap() as usize;
+    assert_eq!((s2, e2), (1, 4));
+    assert_eq!(scalar_slice(r2, s2, e2), "東京都");
+
+    // Unquoted 東京 also returns exact scalar span [1, 3) on "İ東京都".
+    let u_res = call(
+        &b,
+        json!({"op": "search_fts", "index_name": "caps_cjk", "query": "東京", "limit": 5}),
+    );
+    let u_hit2 = u_res["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["key"] == json!([2]))
+        .unwrap();
+    let um = &u_hit2["matches"][0];
+    let us = um["start"].as_u64().unwrap() as usize;
+    let ue = um["end"].as_u64().unwrap() as usize;
+    assert_eq!((us, ue), (1, 3));
+    assert_eq!(scalar_slice(r2, us, ue), "東京");
+
+    // Hybrid search must reject mismatched key_cols or relation against fts_index metadata.
+    call(
+        &b,
+        json!({
+            "op": "build_fts_index",
+            "index_name": "caps_by_caption",
+            "relation": "caps",
+            "key_cols": ["caption"],
+            "text_cols": ["caption"]
+        }),
+    );
+    let bad_keys = b
+        .call(
+            &json!({
+                "op": "search_vectors",
+                "relation": "caps",
+                "key_cols": ["id"],
+                "vector_col": "emb",
+                "query_vector": [1.0, 0.0],
+                "limit": 5,
+                "fts_index": "caps_by_caption",
+                "fts_query": "Alice"
+            })
+            .to_string(),
+            None,
+        )
+        .err()
+        .unwrap();
+    assert_eq!(bad_keys.code(), "invalid_argument");
+
+    call(
+        &b,
+        json!({
+            "op": "define_relation",
+            "name": "other_caps",
+            "kind": "bulk",
+            "key_cols": ["id"],
+            "schema": [
+                {"name": "id", "type": "BIGINT", "nullable": false},
+                {"name": "emb", "type": "FLOAT[]", "nullable": false}
+            ]
+        }),
+    );
+    let bad_rel = b
+        .call(
+            &json!({
+                "op": "search_vectors",
+                "relation": "other_caps",
+                "key_cols": ["id"],
+                "vector_col": "emb",
+                "query_vector": [1.0, 0.0],
+                "limit": 5,
+                "fts_index": "caps_cjk",
+                "fts_query": "東京"
+            })
+            .to_string(),
+            None,
+        )
+        .err()
+        .unwrap();
+    assert_eq!(bad_rel.code(), "invalid_argument");
+}
+
+#[test]
+fn ordinary_journalistic_queries_multi_token_highlights_and_huge_limit() {
+    let td = tempfile::tempdir().unwrap();
+    let b = Bucket::open(td.path()).unwrap();
+
+    call(
+        &b,
+        json!({
+            "op": "define_relation",
+            "name": "quotes",
+            "kind": "bulk",
+            "key_cols": ["id"],
+            "schema": [
+                {"name": "id", "type": "BIGINT", "nullable": false},
+                {"name": "text", "type": "VARCHAR", "nullable": false},
+                {"name": "emb", "type": "FLOAT[]", "nullable": false}
+            ]
+        }),
+    );
+    let s1 = "Mr. O'Brien (D) said yes";
+    let s2 = "starts at 10:30 with covid-19 updates";
+    let s3 = "e-mail me at mail e";
+    let s4 = "İ Alice testified at §12:4";
+    call(
+        &b,
+        json!({
+            "op": "commit_bulk_parquet",
+            "relation": "quotes",
+            "replaced_unit_ids": ["q1", "q2", "q3", "q4"],
+            "rows": [
+                {"id": 1, "text": s1, "emb": [1.0, 0.0], "_ll_unit_id": "q1"},
+                {"id": 2, "text": s2, "emb": [0.5, 0.5], "_ll_unit_id": "q2"},
+                {"id": 3, "text": s3, "emb": [0.0, 1.0], "_ll_unit_id": "q3"},
+                {"id": 4, "text": s4, "emb": [0.2, 0.8], "_ll_unit_id": "q4"}
+            ]
+        }),
+    );
+    call(
+        &b,
+        json!({
+            "op": "build_fts_index",
+            "index_name": "quotes_fts",
+            "relation": "quotes",
+            "key_cols": ["id"],
+            "text_cols": ["text"]
+        }),
+    );
+
+    // Apostrophe: O'Brien
+    let r_ob = call(
+        &b,
+        json!({"op": "search_fts", "index_name": "quotes_fts", "query": "O'Brien", "limit": 5}),
+    );
+    assert_eq!(r_ob["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(r_ob["hits"][0]["key"], json!([1]));
+    let m_ob = &r_ob["hits"][0]["matches"][0];
+    assert_eq!(
+        scalar_slice(
+            s1,
+            m_ob["start"].as_u64().unwrap() as usize,
+            m_ob["end"].as_u64().unwrap() as usize
+        ),
+        "O'Brien"
+    );
+
+    // Colon in time (non-field prefix): 10:30
+    let r_time = call(
+        &b,
+        json!({"op": "search_fts", "index_name": "quotes_fts", "query": "10:30", "limit": 5}),
+    );
+    assert_eq!(r_time["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(r_time["hits"][0]["key"], json!([2]));
+    let m_time = &r_time["hits"][0]["matches"][0];
+    assert_eq!(
+        scalar_slice(
+            s2,
+            m_time["start"].as_u64().unwrap() as usize,
+            m_time["end"].as_u64().unwrap() as usize
+        ),
+        "10:30"
+    );
+
+    // Unbalanced parenthesis and section citation do not error.
+    let r_paren = call(
+        &b,
+        json!({"op": "search_fts", "index_name": "quotes_fts", "query": "said (yes", "limit": 5}),
+    );
+    assert_eq!(r_paren["hits"][0]["key"], json!([1]));
+    let r_sec = call(
+        &b,
+        json!({"op": "search_fts", "index_name": "quotes_fts", "query": "§12:4", "limit": 5}),
+    );
+    assert_eq!(r_sec["hits"][0]["key"], json!([4]));
+
+    // Multi-token word `e-mail` highlights ONLY (0, 6), never lone `mail` or `e`.
+    let r_mail = call(
+        &b,
+        json!({"op": "search_fts", "index_name": "quotes_fts", "query": "e-mail", "limit": 5}),
+    );
+    let m_mail = r_mail["hits"][0]["matches"].as_array().unwrap();
+    assert_eq!(m_mail.len(), 1, "expected only e-mail span, got {m_mail:?}");
+    assert_eq!(
+        (
+            m_mail[0]["start"].as_u64().unwrap(),
+            m_mail[0]["end"].as_u64().unwrap()
+        ),
+        (0, 6)
+    );
+    assert_eq!(scalar_slice(s3, 0, 6), "e-mail");
+
+    // Dotted I with default tokenizer preserves exact scalar offset for Alice: [2, 7).
+    let r_alice = call(
+        &b,
+        json!({"op": "search_fts", "index_name": "quotes_fts", "query": "Alice", "limit": 5}),
+    );
+    let m_a = &r_alice["hits"][0]["matches"][0];
+    assert_eq!(
+        (m_a["start"].as_u64().unwrap(), m_a["end"].as_u64().unwrap()),
+        (2, 7)
+    );
+    assert_eq!(scalar_slice(s4, 2, 7), "Alice");
+
+    // Huge limit (1 trillion) must clamp safely without aborting or overflowing.
+    let r_huge_fts = call(
+        &b,
+        json!({"op": "search_fts", "index_name": "quotes_fts", "query": "Alice", "limit": 1_000_000_000_000u64}),
+    );
+    assert_eq!(r_huge_fts["hits"].as_array().unwrap().len(), 1);
+    let r_huge_vec = call(
+        &b,
+        json!({
+            "op": "search_vectors",
+            "relation": "quotes",
+            "key_cols": ["id"],
+            "vector_col": "emb",
+            "query_vector": [1.0, 0.0],
+            "limit": 1_000_000_000_000u64,
+            "fts_index": "quotes_fts",
+            "fts_query": "Alice"
+        }),
+    );
+    assert_eq!(r_huge_vec["hits"].as_array().unwrap().len(), 4);
+}
+
+#[test]
+fn extended_column_types_and_concurrent_rebuild_safety() {
+    let td = tempfile::tempdir().unwrap();
+    let b = Bucket::open(td.path()).unwrap();
+
+    call(
+        &b,
+        json!({
+            "op": "define_relation",
+            "name": "events",
+            "kind": "bulk",
+            "key_cols": ["at"],
+            "schema": [
+                {"name": "at", "type": "TIMESTAMP", "nullable": false},
+                {"name": "tags", "type": "VARCHAR[]", "nullable": true},
+                {"name": "note", "type": "VARCHAR", "nullable": true}
+            ]
+        }),
+    );
+    let ts1 = "2026-01-02T03:04:05Z";
+    let ts2 = "2026-01-03T04:05:06Z";
+    call(
+        &b,
+        json!({
+            "op": "commit_bulk_parquet",
+            "relation": "events",
+            "replaced_unit_ids": ["e1", "e2"],
+            "rows": [
+                {"at": ts1, "tags": ["city hall", "budget"], "note": "gen0", "_ll_unit_id": "e1"},
+                {"at": ts2, "tags": ["parks"], "note": "gen0", "_ll_unit_id": "e2"}
+            ]
+        }),
+    );
+    call(
+        &b,
+        json!({
+            "op": "build_fts_index",
+            "index_name": "events_fts",
+            "relation": "events",
+            "key_cols": ["at"],
+            "text_cols": ["tags", "note", "at"]
+        }),
+    );
+    let r_tag = call(
+        &b,
+        json!({"op": "search_fts", "index_name": "events_fts", "query": "budget", "limit": 5}),
+    );
+    assert_eq!(r_tag["hits"][0]["key"], json!([ts1]));
+
+    // Returned TIMESTAMP key works directly as a write_override subject_key.
+    call(
+        &b,
+        json!({
+            "op": "write_override",
+            "overwrite": true,
+            "overrides": [{
+                "target_relation": "events",
+                "subject_key": r_tag["hits"][0]["key"],
+                "field": "note",
+                "value": "gen1"
+            }]
+        }),
+    );
+
+    // Concurrent rebuilds + searches across separate Bucket handles must never see a missing or corrupted index.
+    let dir = td.path().to_path_buf();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut readers = Vec::new();
+    for _ in 0..2 {
+        let rdir = dir.clone();
+        let rstop = stop.clone();
+        readers.push(std::thread::spawn(move || {
+            let rb = Bucket::open_read_only(&rdir).unwrap();
+            let mut reads = 0usize;
+            while !rstop.load(std::sync::atomic::Ordering::Relaxed) || reads < 5 {
+                let res = rb
+                    .call(
+                        &json!({"op": "search_fts", "index_name": "events_fts", "query": "budget", "limit": 5})
+                            .to_string(),
+                        None,
+                    )
+                    .expect("concurrent search_fts must not fail during swap");
+                assert_eq!(res["hits"].as_array().unwrap().len(), 1);
+                reads += 1;
+            }
+        }));
+    }
+    for i in 0..10 {
+        call(
+            &b,
+            json!({
+                "op": "write_override",
+                "overwrite": true,
+                "overrides": [{
+                    "target_relation": "events",
+                    "subject_key": [ts1],
+                    "field": "note",
+                    "value": format!("gen{i}")
+                }]
+            }),
+        );
+        call(
+            &b,
+            json!({
+                "op": "build_fts_index",
+                "index_name": "events_fts",
+                "relation": "events",
+                "key_cols": ["at"],
+                "text_cols": ["tags", "note", "at"]
+            }),
+        );
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for h in readers {
+        h.join().unwrap();
+    }
+}

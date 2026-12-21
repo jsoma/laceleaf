@@ -1,28 +1,30 @@
-use std::collections::BTreeSet;
-use std::fs;
+use std::collections::{BTreeSet, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tantivy::collector::TopDocs;
-use tantivy::query::QueryParser;
+use tantivy::query::{BooleanQuery, FuzzyTermQuery, Occur, PhraseQuery, Query, TermQuery};
 use tantivy::schema::{
     Field, IndexRecordOption, STORED, STRING, Schema, TextFieldIndexing, TextOptions,
     Value as TantivyValue,
 };
 use tantivy::tokenizer::{LowerCaser, NgramTokenizer, SimpleTokenizer, TextAnalyzer, TokenStream};
-use tantivy::{Index, TantivyDocument};
+use tantivy::{Index, TantivyDocument, Term};
 
 use crate::Bucket;
 use crate::error::{CoreError, CoreResult};
 use crate::identity::canonical_json;
 use crate::query::QueryEngine;
 use crate::query::views::ident;
-use crate::search::{arrow_scalar_to_json, validate_index_name};
+use crate::search::{arrow_scalar_to_json, arrow_text_to_string, validate_index_name};
 
 const TOK_DEFAULT: &str = "ll_default";
 const TOK_CJK: &str = "ll_cjk";
 const WRITER_HEAP_BYTES: usize = 15_000_000;
+const META_FILE: &str = "laceleaf_meta.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuildFtsIndexRequest {
@@ -85,14 +87,14 @@ pub struct SearchFtsResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct IndexMeta {
-    index_name: String,
-    relation: String,
-    key_cols: Vec<String>,
-    text_cols: Vec<String>,
-    tokenizer: String,
-    indexed_rev: i64,
-    doc_count: usize,
+pub(crate) struct IndexMeta {
+    pub(crate) index_name: String,
+    pub(crate) relation: String,
+    pub(crate) key_cols: Vec<String>,
+    pub(crate) text_cols: Vec<String>,
+    pub(crate) tokenizer: String,
+    pub(crate) indexed_rev: i64,
+    pub(crate) doc_count: usize,
 }
 
 fn tantivy_err(e: impl std::fmt::Display) -> CoreError {
@@ -133,6 +135,56 @@ fn register_tokenizers(index: &Index) -> CoreResult<()> {
 
 fn index_dir(bucket_dir: &Path, index_name: &str) -> PathBuf {
     bucket_dir.join("search").join(index_name)
+}
+
+fn index_lock_path(bucket_dir: &Path, index_name: &str) -> PathBuf {
+    bucket_dir
+        .join("search")
+        .join(format!(".{index_name}.lock"))
+}
+
+struct IndexLockGuard {
+    _file: File,
+}
+
+fn flock_blocking(file: &File, op: libc::c_int) -> CoreResult<()> {
+    loop {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), op) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err.into());
+    }
+}
+
+/// Acquire blocking shared lock (`LOCK_SH`) on `<bucket>/search/.<index_name>.lock`.
+/// Works on read-only buckets across threads and processes; returns `Ok(None)` if the lock file does not exist.
+fn acquire_index_shared(bucket_dir: &Path, index_name: &str) -> CoreResult<Option<IndexLockGuard>> {
+    let path = index_lock_path(bucket_dir, index_name);
+    let file = match OpenOptions::new().read(true).open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    flock_blocking(&file, libc::LOCK_SH)?;
+    Ok(Some(IndexLockGuard { _file: file }))
+}
+
+/// Acquire blocking exclusive lock (`LOCK_EX`) on `<bucket>/search/.<index_name>.lock`
+/// only around the atomic directory swap so readers never observe a half-swapped or mixed generation.
+fn acquire_index_exclusive(bucket_dir: &Path, index_name: &str) -> CoreResult<IndexLockGuard> {
+    let path = index_lock_path(bucket_dir, index_name);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .open(&path)?;
+    flock_blocking(&file, libc::LOCK_EX)?;
+    Ok(IndexLockGuard { _file: file })
 }
 
 /// Build (or atomically rebuild) a disposable Tantivy BM25 index under `<bucket>/search/<index_name>/`
@@ -228,12 +280,8 @@ pub fn build_fts_index(
                 let mut doc = TantivyDocument::new();
                 doc.add_text(key_field, &key_json);
                 for (ti, (_col_name, field)) in text_fields.iter().enumerate() {
-                    let val = arrow_scalar_to_json(batch.column(k_count + ti).as_ref(), row)?;
-                    if let Some(s) = match val {
-                        Value::Null => None,
-                        Value::String(s) => Some(s),
-                        other => Some(canonical_json(&other)?),
-                    } {
+                    if let Some(s) = arrow_text_to_string(batch.column(k_count + ti).as_ref(), row)?
+                    {
                         doc.add_text(*field, &s);
                     }
                 }
@@ -253,7 +301,7 @@ pub fn build_fts_index(
             doc_count,
         };
         fs::write(
-            tmp_dir.join("laceleaf_meta.json"),
+            tmp_dir.join(META_FILE),
             serde_json::to_string_pretty(&meta)?,
         )?;
         Ok(doc_count)
@@ -267,22 +315,35 @@ pub fn build_fts_index(
         }
     };
 
-    // Atomically swap new index directory into place.
+    // Serialize ONLY the short directory swap against concurrent readers on this index.
     let final_dir = index_dir(bucket.path(), &req.index_name);
     let old_dir = search_root.join(format!(".{}.{}.old", req.index_name, uuid::Uuid::new_v4()));
-    let moved_old = if final_dir.exists() {
-        fs::rename(&final_dir, &old_dir)?;
-        true
-    } else {
-        false
-    };
-    if let Err(e) = fs::rename(&tmp_dir, &final_dir) {
-        if moved_old {
-            let _ = fs::rename(&old_dir, &final_dir);
+    let moved_old = {
+        let _swap_guard = match acquire_index_exclusive(bucket.path(), &req.index_name) {
+            Ok(g) => g,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&tmp_dir);
+                return Err(e);
+            }
+        };
+        let moved = if final_dir.exists() {
+            if let Err(e) = fs::rename(&final_dir, &old_dir) {
+                let _ = fs::remove_dir_all(&tmp_dir);
+                return Err(e.into());
+            }
+            true
+        } else {
+            false
+        };
+        if let Err(e) = fs::rename(&tmp_dir, &final_dir) {
+            if moved && fs::rename(&old_dir, &final_dir).is_err() {
+                let _ = fs::remove_dir_all(&old_dir);
+            }
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(e.into());
         }
-        let _ = fs::remove_dir_all(&tmp_dir);
-        return Err(e.into());
-    }
+        moved
+    };
     if moved_old {
         let _ = fs::remove_dir_all(&old_dir);
     }
@@ -294,12 +355,20 @@ pub fn build_fts_index(
     })
 }
 
-#[derive(Debug)]
-struct QuerySpec {
-    /// `(optional_field, phrase_tokens)`
-    phrases: Vec<(Option<String>, Vec<String>)>,
-    /// `(optional_field, single_token)`
-    terms: Vec<(Option<String>, String)>,
+#[derive(Debug, Clone)]
+enum ClauseKind {
+    /// Quoted exact phrase `"..."`.
+    QuotedPhrase { raw: String, tokens: Vec<String> },
+    /// Bare whitespace-delimited search token (may tokenize into 1+ sub-tokens, e.g. `O'Brien`, `10:30`).
+    BareTerm { raw: String, tokens: Vec<String> },
+}
+
+#[derive(Debug, Clone)]
+struct QueryClause {
+    negated: bool,
+    /// Only `Some(col)` when `col` is an actual indexed text column in `meta.text_cols`.
+    field: Option<String>,
+    kind: ClauseKind,
 }
 
 fn tokenize_with_offsets(analyzer: &mut TextAnalyzer, text: &str) -> Vec<(String, usize, usize)> {
@@ -312,13 +381,20 @@ fn tokenize_with_offsets(analyzer: &mut TextAnalyzer, text: &str) -> Vec<(String
     out
 }
 
-fn parse_query_for_highlights(raw: &str, tokenizer_name: &str) -> CoreResult<QuerySpec> {
+/// Lenient, deterministic parser shared by both Tantivy query construction and highlighting.
+/// Never rejects ordinary journalistic text (`O'Brien`, `10:30`, `said (yes`, `§12:4`).
+/// Recognizes `"quoted phrases"`, leading `-negation`, and `field:` ONLY when `field` is an indexed text column.
+fn parse_search_query(
+    raw: &str,
+    tokenizer_name: &str,
+    text_cols: &[String],
+) -> CoreResult<Vec<QueryClause>> {
     let mut analyzer = make_analyzer(tokenizer_name)?;
-    let mut phrases = Vec::new();
-    let mut terms = Vec::new();
+    let valid_fields: HashSet<&str> = text_cols.iter().map(String::as_str).collect();
     let chars: Vec<char> = raw.chars().collect();
     let n = chars.len();
     let mut i = 0;
+    let mut clauses = Vec::new();
 
     while i < n {
         while i < n && chars[i].is_whitespace() {
@@ -327,32 +403,32 @@ fn parse_query_for_highlights(raw: &str, tokenizer_name: &str) -> CoreResult<Que
         if i >= n {
             break;
         }
-        // Skip negated clauses (`-term` or `-"phrase"`).
-        let negated = if chars[i] == '-' {
+
+        // Leading `-` negates the clause only when immediately followed by non-whitespace.
+        let negated = if chars[i] == '-' && i + 1 < n && !chars[i + 1].is_whitespace() {
             i += 1;
             true
         } else {
             false
         };
-        if i >= n {
-            break;
-        }
 
-        // Optional `field:` prefix.
+        // Optional `field:` prefix ONLY when `field` is an actual indexed column.
         let mut field_prefix: Option<String> = None;
-        let start = i;
         if chars[i] != '"' {
             let mut j = i;
             while j < n && (chars[j].is_alphanumeric() || chars[j] == '_') {
                 j += 1;
             }
             if j > i && j < n && chars[j] == ':' {
-                field_prefix = Some(chars[i..j].iter().collect());
-                i = j + 1;
+                let candidate: String = chars[i..j].iter().collect();
+                if valid_fields.contains(candidate.as_str()) {
+                    field_prefix = Some(candidate);
+                    i = j + 1;
+                    if i >= n || chars[i].is_whitespace() {
+                        continue;
+                    }
+                }
             }
-        }
-        if i >= n {
-            break;
         }
 
         if chars[i] == '"' {
@@ -361,18 +437,23 @@ fn parse_query_for_highlights(raw: &str, tokenizer_name: &str) -> CoreResult<Que
             while i < n && chars[i] != '"' {
                 i += 1;
             }
-            let phrase_text: String = chars[p_start..i].iter().collect();
+            let phrase_raw: String = chars[p_start..i].iter().collect();
             if i < n && chars[i] == '"' {
                 i += 1;
             }
-            if !negated {
-                let p_toks: Vec<String> = tokenize_with_offsets(&mut analyzer, &phrase_text)
-                    .into_iter()
-                    .map(|(t, _, _)| t)
-                    .collect();
-                if !p_toks.is_empty() {
-                    phrases.push((field_prefix, p_toks));
-                }
+            let tokens: Vec<String> = tokenize_with_offsets(&mut analyzer, &phrase_raw)
+                .into_iter()
+                .map(|(t, _, _)| t)
+                .collect();
+            if !tokens.is_empty() {
+                clauses.push(QueryClause {
+                    negated,
+                    field: field_prefix,
+                    kind: ClauseKind::QuotedPhrase {
+                        raw: phrase_raw,
+                        tokens,
+                    },
+                });
             }
         } else {
             let t_start = i;
@@ -380,26 +461,165 @@ fn parse_query_for_highlights(raw: &str, tokenizer_name: &str) -> CoreResult<Que
                 i += 1;
             }
             let word: String = chars[t_start..i].iter().collect();
-            if start == t_start && matches!(word.as_str(), "AND" | "OR" | "NOT") {
+            if !negated && field_prefix.is_none() && matches!(word.as_str(), "AND" | "OR" | "NOT") {
                 continue;
             }
-            if !negated {
-                let w_toks: Vec<String> = tokenize_with_offsets(&mut analyzer, &word)
-                    .into_iter()
-                    .map(|(t, _, _)| t)
-                    .collect();
-                if tokenizer_name == "cjk" && w_toks.len() > 1 {
-                    phrases.push((field_prefix, w_toks));
-                } else {
-                    for t in w_toks {
-                        terms.push((field_prefix.clone(), t));
-                    }
-                }
+            let tokens: Vec<String> = tokenize_with_offsets(&mut analyzer, &word)
+                .into_iter()
+                .map(|(t, _, _)| t)
+                .collect();
+            if !tokens.is_empty() {
+                clauses.push(QueryClause {
+                    negated,
+                    field: field_prefix,
+                    kind: ClauseKind::BareTerm { raw: word, tokens },
+                });
             }
         }
     }
 
-    Ok(QuerySpec { phrases, terms })
+    Ok(clauses)
+}
+
+fn build_field_clause_query(
+    field: Field,
+    clause: &QueryClause,
+    tokenizer_name: &str,
+    fuzzy_distance: u8,
+) -> Box<dyn Query> {
+    match (&clause.kind, tokenizer_name) {
+        (ClauseKind::QuotedPhrase { tokens, .. }, "cjk")
+        | (ClauseKind::BareTerm { tokens, .. }, "cjk") => {
+            // Require all unique n-gram tokens within this field (exact contiguous phrase
+            // verification for QuotedPhrase runs before applying req.limit).
+            let mut seen = HashSet::new();
+            let mut subs: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+            for t in tokens {
+                if seen.insert(t.as_str()) {
+                    let term = Term::from_field_text(field, t);
+                    let q: Box<dyn Query> = if fuzzy_distance > 0
+                        && matches!(clause.kind, ClauseKind::BareTerm { .. })
+                    {
+                        Box::new(FuzzyTermQuery::new(term, fuzzy_distance, true))
+                    } else {
+                        Box::new(TermQuery::new(
+                            term,
+                            IndexRecordOption::WithFreqsAndPositions,
+                        ))
+                    };
+                    subs.push((Occur::Must, q));
+                }
+            }
+            if subs.len() == 1 {
+                subs.pop().unwrap().1
+            } else {
+                Box::new(BooleanQuery::new(subs))
+            }
+        }
+        (ClauseKind::QuotedPhrase { tokens, .. }, _) => {
+            if tokens.len() == 1 {
+                Box::new(TermQuery::new(
+                    Term::from_field_text(field, &tokens[0]),
+                    IndexRecordOption::WithFreqsAndPositions,
+                ))
+            } else {
+                let terms: Vec<Term> = tokens
+                    .iter()
+                    .map(|t| Term::from_field_text(field, t))
+                    .collect();
+                Box::new(PhraseQuery::new(terms))
+            }
+        }
+        (ClauseKind::BareTerm { tokens, .. }, _) => {
+            if tokens.len() == 1 {
+                let term = Term::from_field_text(field, &tokens[0]);
+                if fuzzy_distance > 0 {
+                    Box::new(FuzzyTermQuery::new(term, fuzzy_distance, true))
+                } else {
+                    Box::new(TermQuery::new(
+                        term,
+                        IndexRecordOption::WithFreqsAndPositions,
+                    ))
+                }
+            } else if fuzzy_distance == 0 {
+                // Multi-subtoken bare words like `O'Brien` or `10:30` match contiguously as a phrase.
+                let terms: Vec<Term> = tokens
+                    .iter()
+                    .map(|t| Term::from_field_text(field, t))
+                    .collect();
+                Box::new(PhraseQuery::new(terms))
+            } else {
+                let subs: Vec<(Occur, Box<dyn Query>)> = tokens
+                    .iter()
+                    .map(|t| {
+                        let term = Term::from_field_text(field, t);
+                        (
+                            Occur::Must,
+                            Box::new(FuzzyTermQuery::new(term, fuzzy_distance, true))
+                                as Box<dyn Query>,
+                        )
+                    })
+                    .collect();
+                Box::new(BooleanQuery::new(subs))
+            }
+        }
+    }
+}
+
+fn build_tantivy_query(
+    clauses: &[QueryClause],
+    text_fields: &[(String, Field)],
+    tokenizer_name: &str,
+    fuzzy_distance: u8,
+) -> Option<Box<dyn Query>> {
+    let has_positive = clauses.iter().any(|c| !c.negated);
+    if !has_positive {
+        return None;
+    }
+
+    let mut top_subs: Vec<(Occur, Box<dyn Query>)> = Vec::with_capacity(clauses.len());
+    for clause in clauses {
+        let target_fields: Vec<Field> = match &clause.field {
+            Some(name) => text_fields
+                .iter()
+                .filter(|(col, _)| col == name)
+                .map(|(_, f)| *f)
+                .collect(),
+            None => text_fields.iter().map(|(_, f)| *f).collect(),
+        };
+        if target_fields.is_empty() {
+            continue;
+        }
+        let clause_query: Box<dyn Query> = if target_fields.len() == 1 {
+            build_field_clause_query(target_fields[0], clause, tokenizer_name, fuzzy_distance)
+        } else {
+            let disjs: Vec<(Occur, Box<dyn Query>)> = target_fields
+                .into_iter()
+                .map(|f| {
+                    (
+                        Occur::Should,
+                        build_field_clause_query(f, clause, tokenizer_name, fuzzy_distance),
+                    )
+                })
+                .collect();
+            Box::new(BooleanQuery::new(disjs))
+        };
+
+        let occur = if clause.negated {
+            Occur::MustNot
+        } else if matches!(clause.kind, ClauseKind::QuotedPhrase { .. }) {
+            Occur::Must
+        } else {
+            Occur::Should
+        };
+        top_subs.push((occur, clause_query));
+    }
+
+    if top_subs.is_empty() {
+        None
+    } else {
+        Some(Box::new(BooleanQuery::new(top_subs)))
+    }
 }
 
 /// Optimal string alignment (Damerau-Levenshtein) distance matching Tantivy fuzzy search.
@@ -441,109 +661,204 @@ fn byte_to_scalar(text: &str, byte_idx: usize) -> usize {
     text[..clamped].chars().count()
 }
 
+/// Find exact zero-based half-open Unicode scalar spans `[start, end)` in `full_text` where
+/// case-folded `needle` occurs contiguously. Maps every case-folded char back to its original
+/// scalar index in `full_text`, so 1-to-many casefolds (e.g. `'İ' -> "i\u{0307}"`) never drift.
+fn find_case_folded_scalar_spans(full_text: &str, needle: &str) -> Vec<(usize, usize)> {
+    let needle_chars: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
+    if needle_chars.is_empty() {
+        return Vec::new();
+    }
+    let mut folded: Vec<char> = Vec::new();
+    let mut orig_idx: Vec<usize> = Vec::new();
+    for (si, ch) in full_text.chars().enumerate() {
+        for lc in ch.to_lowercase() {
+            folded.push(lc);
+            orig_idx.push(si);
+        }
+    }
+    if needle_chars.len() > folded.len() {
+        return Vec::new();
+    }
+    let mut spans = Vec::new();
+    for i in 0..=(folded.len() - needle_chars.len()) {
+        if folded[i..i + needle_chars.len()] == needle_chars[..] {
+            let start = orig_idx[i];
+            let end = orig_idx[i + needle_chars.len() - 1] + 1;
+            spans.push((start, end));
+        }
+    }
+    spans
+}
+
 fn extract_snippet(chars: &[char], start: usize, end: usize) -> String {
     let win_start = start.saturating_sub(32);
     let win_end = (end + 32).min(chars.len());
     chars[win_start..win_end].iter().collect()
 }
 
+/// Verify that a candidate document satisfies all CJK quoted phrase clauses contiguously
+/// in its stored field text (preventing n-gram false positives like `"東京X京都"` for `"東京都"`).
+fn doc_satisfies_cjk_quoted_phrases(
+    doc_fields: &[(String, String)],
+    clauses: &[QueryClause],
+) -> bool {
+    for clause in clauses {
+        let ClauseKind::QuotedPhrase { raw, .. } = &clause.kind else {
+            continue;
+        };
+        let matched = doc_fields.iter().any(|(col, text)| {
+            if let Some(target) = &clause.field {
+                if target != col {
+                    return false;
+                }
+            }
+            !find_case_folded_scalar_spans(text, raw).is_empty()
+        });
+        if clause.negated {
+            if matched {
+                return false;
+            }
+        } else if !matched {
+            return false;
+        }
+    }
+    true
+}
+
 /// Find zero-based half-open Unicode scalar spans `[start, end)` in `full_text` for matched
-/// phrases and terms.
+/// positive clauses.
 fn find_field_matches(
     field_name: &str,
     full_text: &str,
-    spec: &QuerySpec,
+    clauses: &[QueryClause],
     tokenizer_name: &str,
     fuzzy_distance: u8,
 ) -> CoreResult<Vec<FtsMatch>> {
-    let mut analyzer = make_analyzer(tokenizer_name)?;
-    let toks = tokenize_with_offsets(&mut analyzer, full_text);
-    if toks.is_empty() {
-        return Ok(Vec::new());
-    }
+    let mut scalar_spans: Vec<(usize, usize)> = Vec::new();
 
-    let mut byte_spans: Vec<(usize, usize)> = Vec::new();
+    if tokenizer_name == "cjk" {
+        let mut analyzer = make_analyzer("cjk")?;
+        let toks = tokenize_with_offsets(&mut analyzer, full_text);
+        let max_dist = usize::from(fuzzy_distance);
 
-    // 1. Exact phrase matches (also covers multi-char CJK spans).
-    for (opt_field, p_toks) in &spec.phrases {
-        if let Some(f) = opt_field {
-            if f != field_name {
+        for clause in clauses {
+            if clause.negated {
                 continue;
             }
-        }
-        let plen = p_toks.len();
-        if plen == 0 || plen > toks.len() {
-            continue;
-        }
-        if tokenizer_name == "cjk" {
-            // For NgramTokenizer(1,2), tokens overlap at multiple lengths at the same position;
-            // match by finding exact substring occurrence in lowercased text.
-            // Reconstruct target substring from 1-gram tokens (every single char is emitted!).
-            let needle: String = p_toks
-                .iter()
-                .filter(|t| t.chars().count() == 1)
-                .cloned()
-                .collect();
-            if !needle.is_empty() {
-                let lower = full_text.to_lowercase();
-                let mut search_from = 0usize;
-                while let Some(pos) = lower[search_from..].find(&needle) {
-                    let abs_start = search_from + pos;
-                    let abs_end = abs_start + needle.len();
-                    // Verify boundaries align in full_text when byte lengths match.
-                    if abs_end <= full_text.len()
-                        && full_text.is_char_boundary(abs_start)
-                        && full_text.is_char_boundary(abs_end)
-                    {
-                        byte_spans.push((abs_start, abs_end));
+            if let Some(f) = &clause.field {
+                if f != field_name {
+                    continue;
+                }
+            }
+            match &clause.kind {
+                ClauseKind::QuotedPhrase { raw, .. } => {
+                    scalar_spans.extend(find_case_folded_scalar_spans(full_text, raw));
+                }
+                ClauseKind::BareTerm { raw, tokens } => {
+                    let exact = find_case_folded_scalar_spans(full_text, raw);
+                    if !exact.is_empty() {
+                        scalar_spans.extend(exact);
+                    } else {
+                        for q_tok in tokens {
+                            for (tok_text, b_start, b_end) in &toks {
+                                let ok = if max_dist == 0 {
+                                    tok_text == q_tok
+                                } else {
+                                    tok_text == q_tok
+                                        || damerau_levenshtein(tok_text, q_tok) <= max_dist
+                                };
+                                if ok {
+                                    scalar_spans.push((
+                                        byte_to_scalar(full_text, *b_start),
+                                        byte_to_scalar(full_text, *b_end),
+                                    ));
+                                }
+                            }
+                        }
                     }
-                    let step = needle.chars().next().map(char::len_utf8).unwrap_or(1);
-                    search_from = abs_start + step;
-                }
-            }
-        } else {
-            for i in 0..=toks.len() - plen {
-                if toks[i..i + plen]
-                    .iter()
-                    .zip(p_toks.iter())
-                    .all(|((t, _, _), pt)| t == pt)
-                {
-                    byte_spans.push((toks[i].1, toks[i + plen - 1].2));
                 }
             }
         }
-    }
+    } else {
+        let mut analyzer = make_analyzer(tokenizer_name)?;
+        let toks = tokenize_with_offsets(&mut analyzer, full_text);
+        if toks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let max_dist = usize::from(fuzzy_distance);
 
-    // 2. Single-term matches (exact or fuzzy within `fuzzy_distance`).
-    let max_dist = usize::from(fuzzy_distance);
-    for (opt_field, q_term) in &spec.terms {
-        if let Some(f) = opt_field {
-            if f != field_name {
+        for clause in clauses {
+            if clause.negated {
                 continue;
             }
-        }
-        for (tok_text, b_start, b_end) in &toks {
-            let matched = if max_dist == 0 {
-                tok_text == q_term
-            } else {
-                tok_text == q_term || damerau_levenshtein(tok_text, q_term) <= max_dist
-            };
-            if matched {
-                byte_spans.push((*b_start, *b_end));
+            if let Some(f) = &clause.field {
+                if f != field_name {
+                    continue;
+                }
+            }
+            match &clause.kind {
+                ClauseKind::QuotedPhrase { tokens, .. } => {
+                    let plen = tokens.len();
+                    if plen > 0 && plen <= toks.len() {
+                        for i in 0..=toks.len() - plen {
+                            if toks[i..i + plen]
+                                .iter()
+                                .zip(tokens.iter())
+                                .all(|((t, _, _), pt)| t == pt)
+                            {
+                                scalar_spans.push((
+                                    byte_to_scalar(full_text, toks[i].1),
+                                    byte_to_scalar(full_text, toks[i + plen - 1].2),
+                                ));
+                            }
+                        }
+                    }
+                }
+                ClauseKind::BareTerm { tokens, .. } => {
+                    if tokens.len() > 1 && max_dist == 0 {
+                        let plen = tokens.len();
+                        if plen <= toks.len() {
+                            for i in 0..=toks.len() - plen {
+                                if toks[i..i + plen]
+                                    .iter()
+                                    .zip(tokens.iter())
+                                    .all(|((t, _, _), pt)| t == pt)
+                                {
+                                    scalar_spans.push((
+                                        byte_to_scalar(full_text, toks[i].1),
+                                        byte_to_scalar(full_text, toks[i + plen - 1].2),
+                                    ));
+                                }
+                            }
+                        }
+                    } else {
+                        for q_term in tokens {
+                            for (tok_text, b_start, b_end) in &toks {
+                                let matched = if max_dist == 0 {
+                                    tok_text == q_term
+                                } else {
+                                    tok_text == q_term
+                                        || damerau_levenshtein(tok_text, q_term) <= max_dist
+                                };
+                                if matched {
+                                    scalar_spans.push((
+                                        byte_to_scalar(full_text, *b_start),
+                                        byte_to_scalar(full_text, *b_end),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
 
-    if byte_spans.is_empty() {
+    scalar_spans.retain(|(s, e)| s < e);
+    if scalar_spans.is_empty() {
         return Ok(Vec::new());
     }
-
-    // Convert UTF-8 byte spans to zero-based half-open Unicode scalar spans, sort & deduplicate.
-    let mut scalar_spans: Vec<(usize, usize)> = byte_spans
-        .into_iter()
-        .map(|(bs, be)| (byte_to_scalar(full_text, bs), byte_to_scalar(full_text, be)))
-        .filter(|(s, e)| s < e)
-        .collect();
     scalar_spans.sort_unstable();
     scalar_spans.dedup();
 
@@ -571,9 +886,12 @@ fn find_field_matches(
         .collect())
 }
 
-/// Query a built Tantivy BM25 index, returning explicit staleness (`rev`, `index_rev`, `stale`)
-/// and exact zero-based half-open Unicode scalar `[start, end)` match offsets in the full field.
-pub fn search_fts(bucket: &Bucket, req: &SearchFtsRequest) -> CoreResult<SearchFtsResult> {
+/// Internal search entry point returning both the locked `IndexMeta` generation and hits,
+/// serialized against concurrent rebuild swaps via `LOCK_SH` on `<bucket>/search/.<index_name>.lock`.
+pub(crate) fn search_fts_with_meta(
+    bucket: &Bucket,
+    req: &SearchFtsRequest,
+) -> CoreResult<(IndexMeta, SearchFtsResult)> {
     validate_index_name(&req.index_name)?;
     if req.fuzzy_distance > 2 {
         return Err(CoreError::InvalidArgument(
@@ -581,8 +899,15 @@ pub fn search_fts(bucket: &Bucket, req: &SearchFtsRequest) -> CoreResult<SearchF
         ));
     }
 
+    let Some(_read_guard) = acquire_index_shared(bucket.path(), &req.index_name)? else {
+        return Err(CoreError::NotFound(format!(
+            "search index {:?} not found; call build_fts_index first",
+            req.index_name
+        )));
+    };
+
     let dir = index_dir(bucket.path(), &req.index_name);
-    let meta_path = dir.join("laceleaf_meta.json");
+    let meta_path = dir.join(META_FILE);
     if !meta_path.exists() {
         return Err(CoreError::NotFound(format!(
             "search index {:?} not found; call build_fts_index first",
@@ -599,14 +924,18 @@ pub fn search_fts(bucket: &Bucket, req: &SearchFtsRequest) -> CoreResult<SearchF
     let stale = meta.indexed_rev < rev;
 
     if req.limit == 0 || req.query.trim().is_empty() {
-        return Ok(SearchFtsResult {
-            rev,
-            index_rev: meta.indexed_rev,
-            stale,
-            hits: Vec::new(),
-        });
+        return Ok((
+            meta.clone(),
+            SearchFtsResult {
+                rev,
+                index_rev: meta.indexed_rev,
+                stale,
+                hits: Vec::new(),
+            },
+        ));
     }
 
+    let clauses = parse_search_query(&req.query, &meta.tokenizer, &meta.text_cols)?;
     let index = Index::open_in_dir(&dir).map_err(tantivy_err)?;
     register_tokenizers(&index)?;
     let schema = index.schema();
@@ -620,34 +949,64 @@ pub fn search_fts(bucket: &Bucket, req: &SearchFtsRequest) -> CoreResult<SearchF
             .map_err(|e| CoreError::Internal(format!("index missing field {col:?}: {e}")))?;
         text_fields.push((col.clone(), f));
     }
-    let field_list: Vec<Field> = text_fields.iter().map(|(_, f)| *f).collect();
 
-    let mut parser = QueryParser::for_index(&index, field_list.clone());
-    if req.fuzzy_distance > 0 {
-        for f in &field_list {
-            parser.set_field_fuzzy(*f, false, req.fuzzy_distance, true);
-        }
-    }
-    // For CJK queries without explicit quotes, wrap unspaced multi-char CJK queries cleanly
-    // by requiring all n-gram tokens (conjunction by default makes multi-char CJK precise!).
-    if meta.tokenizer == "cjk" {
-        parser.set_conjunction_by_default();
-    }
-    let query = parser
-        .parse_query(&req.query)
-        .map_err(|e| CoreError::InvalidArgument(format!("invalid search query: {e}")))?;
+    let Some(query) =
+        build_tantivy_query(&clauses, &text_fields, &meta.tokenizer, req.fuzzy_distance)
+    else {
+        return Ok((
+            meta.clone(),
+            SearchFtsResult {
+                rev,
+                index_rev: meta.indexed_rev,
+                stale,
+                hits: Vec::new(),
+            },
+        ));
+    };
 
     let reader = index.reader().map_err(tantivy_err)?;
     let searcher = reader.searcher();
+    let total_docs = usize::try_from(searcher.num_docs()).unwrap_or(usize::MAX);
+    let effective_limit = req.limit.min(total_docs);
+    if effective_limit == 0 {
+        return Ok((
+            meta.clone(),
+            SearchFtsResult {
+                rev,
+                index_rev: meta.indexed_rev,
+                stale,
+                hits: Vec::new(),
+            },
+        ));
+    }
+    let needs_cjk_phrase_filter = meta.tokenizer == "cjk"
+        && clauses
+            .iter()
+            .any(|c| matches!(c.kind, ClauseKind::QuotedPhrase { .. }));
+    let fetch_limit = if needs_cjk_phrase_filter {
+        total_docs
+    } else {
+        effective_limit
+    };
+
     let top_docs = searcher
-        .search(&query, &TopDocs::with_limit(req.limit).order_by_score())
+        .search(&query, &TopDocs::with_limit(fetch_limit).order_by_score())
         .map_err(tantivy_err)?;
 
-    let q_spec = parse_query_for_highlights(&req.query, &meta.tokenizer)?;
-    let mut hits = Vec::with_capacity(top_docs.len());
-
+    let mut hits = Vec::with_capacity(effective_limit.min(top_docs.len()));
     for (score, doc_addr) in top_docs {
         let doc: TantivyDocument = searcher.doc(doc_addr).map_err(tantivy_err)?;
+        let mut doc_texts: Vec<(String, String)> = Vec::with_capacity(text_fields.len());
+        for (col_name, field) in &text_fields {
+            if let Some(full_text) = doc.get_first(*field).and_then(|v| v.as_str()) {
+                doc_texts.push((col_name.clone(), full_text.to_string()));
+            }
+        }
+
+        if needs_cjk_phrase_filter && !doc_satisfies_cjk_quoted_phrases(&doc_texts, &clauses) {
+            continue;
+        }
+
         let key_json = doc
             .get_first(key_field)
             .and_then(|v| v.as_str())
@@ -659,16 +1018,14 @@ pub fn search_fts(bucket: &Bucket, req: &SearchFtsRequest) -> CoreResult<SearchF
             .ok_or_else(|| CoreError::Internal("_ll_key_json is not an array".into()))?;
 
         let mut matches = Vec::new();
-        for (col_name, field) in &text_fields {
-            if let Some(full_text) = doc.get_first(*field).and_then(|v| v.as_str()) {
-                matches.extend(find_field_matches(
-                    col_name,
-                    full_text,
-                    &q_spec,
-                    &meta.tokenizer,
-                    req.fuzzy_distance,
-                )?);
-            }
+        for (col_name, full_text) in &doc_texts {
+            matches.extend(find_field_matches(
+                col_name,
+                full_text,
+                &clauses,
+                &meta.tokenizer,
+                req.fuzzy_distance,
+            )?);
         }
 
         hits.push(FtsHit {
@@ -676,12 +1033,22 @@ pub fn search_fts(bucket: &Bucket, req: &SearchFtsRequest) -> CoreResult<SearchF
             score: f64::from(score),
             matches,
         });
+        if hits.len() >= effective_limit {
+            break;
+        }
     }
 
-    Ok(SearchFtsResult {
+    let result = SearchFtsResult {
         rev,
         index_rev: meta.indexed_rev,
         stale,
         hits,
-    })
+    };
+    Ok((meta, result))
+}
+
+/// Query a built Tantivy BM25 index, returning explicit staleness (`rev`, `index_rev`, `stale`)
+/// and exact zero-based half-open Unicode scalar `[start, end)` match offsets in the full field.
+pub fn search_fts(bucket: &Bucket, req: &SearchFtsRequest) -> CoreResult<SearchFtsResult> {
+    Ok(search_fts_with_meta(bucket, req)?.1)
 }

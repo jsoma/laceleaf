@@ -10,7 +10,7 @@ use crate::identity::canonical_json;
 use crate::query::QueryEngine;
 use crate::query::views::ident;
 use crate::search::arrow_scalar_to_json;
-use crate::search::fts::{SearchFtsRequest, search_fts};
+use crate::search::fts::{SearchFtsRequest, search_fts_with_meta};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchVectorsRequest {
@@ -213,11 +213,8 @@ pub fn search_vectors(
     );
 
     let engine = QueryEngine::open(bucket)?;
-    let reader = engine.query(bucket, &sql, None)?;
-    let rev = reader.snapshot_rev();
-
     let keep_k = if hybrid {
-        (req.limit * 4).max(100)
+        req.limit.saturating_mul(4).max(100)
     } else {
         req.limit
     };
@@ -230,34 +227,79 @@ pub fn search_vectors(
         })
     };
 
-    let mut scored: Vec<(Vec<Value>, f64)> = Vec::new();
-    let k_count = req.key_cols.len();
-    for batch_res in reader {
-        let batch = batch_res.map_err(|e| CoreError::Query(e.to_string()))?;
-        let vec_col = batch.column(k_count).as_ref();
-        for row in 0..batch.num_rows() {
-            let Some(sim) = score_vector_list_cell(vec_col, row, q64, q_norm)? else {
-                continue;
-            };
-            let mut key = Vec::with_capacity(k_count);
-            for ki in 0..k_count {
-                key.push(arrow_scalar_to_json(batch.column(ki).as_ref(), row)?);
-            }
-            scored.push((key, sim));
-            if scored.len() >= prune_at {
-                scored.select_nth_unstable_by(keep_k, cmp_scored);
-                scored.truncate(keep_k);
+    const MAX_HYBRID_ATTEMPTS: usize = 3;
+    let mut attempt = 0usize;
+    let (rev, scored, fts_opt) = loop {
+        attempt += 1;
+        let reader = engine.query(bucket, &sql, None)?;
+        let rev = reader.snapshot_rev();
+
+        let mut scored: Vec<(Vec<Value>, f64)> = Vec::new();
+        let k_count = req.key_cols.len();
+        for batch_res in reader {
+            let batch = batch_res.map_err(|e| CoreError::Query(e.to_string()))?;
+            let vec_col = batch.column(k_count).as_ref();
+            for row in 0..batch.num_rows() {
+                let Some(sim) = score_vector_list_cell(vec_col, row, q64, q_norm)? else {
+                    continue;
+                };
+                let mut key = Vec::with_capacity(k_count);
+                for ki in 0..k_count {
+                    key.push(arrow_scalar_to_json(batch.column(ki).as_ref(), row)?);
+                }
+                scored.push((key, sim));
+                if scored.len() >= prune_at {
+                    scored.select_nth_unstable_by(keep_k, cmp_scored);
+                    scored.truncate(keep_k);
+                }
             }
         }
-    }
 
-    scored.sort_by(cmp_scored);
-    scored.truncate(keep_k);
+        scored.sort_by(cmp_scored);
+        scored.truncate(keep_k);
 
-    if !hybrid {
-        scored.truncate(req.limit);
+        if !hybrid {
+            break (rev, scored, None);
+        }
+
+        let fts_name = req.fts_index.clone().unwrap();
+        let (fts_meta, fts_res) = search_fts_with_meta(
+            bucket,
+            &SearchFtsRequest {
+                index_name: fts_name.clone(),
+                query: req.fts_query.clone().unwrap(),
+                limit: keep_k,
+                fuzzy_distance: req.fts_fuzzy_distance,
+            },
+        )?;
+        if fts_meta.relation != req.relation {
+            return Err(CoreError::InvalidArgument(format!(
+                "hybrid search relation {:?} does not match fts_index {:?} relation {:?}",
+                req.relation, fts_name, fts_meta.relation
+            )));
+        }
+        if fts_meta.key_cols != req.key_cols {
+            return Err(CoreError::InvalidArgument(format!(
+                "hybrid search key_cols {:?} do not match fts_index {:?} key_cols {:?}",
+                req.key_cols, fts_name, fts_meta.key_cols
+            )));
+        }
+        if fts_res.index_rev > rev {
+            if attempt < MAX_HYBRID_ATTEMPTS {
+                continue;
+            }
+            return Err(CoreError::Query(format!(
+                "fts_index {fts_name:?} (rev {}) is newer than vector snapshot (rev {rev}); retry",
+                fts_res.index_rev
+            )));
+        }
+        break (rev, scored, Some(fts_res));
+    };
+
+    let Some(fts_res) = fts_opt else {
         let hits = scored
             .into_iter()
+            .take(req.limit)
             .map(|(key, sim)| VectorHit {
                 key,
                 score: sim,
@@ -271,20 +313,7 @@ pub fn search_vectors(
             fts_stale: None,
             hits,
         });
-    }
-
-    // Hybrid Reciprocal Rank Fusion (RRF): combine top candidates from vector search and Tantivy BM25.
-    let pool_limit = (req.limit * 4).max(100);
-    scored.truncate(pool_limit);
-    let fts_res = search_fts(
-        bucket,
-        &SearchFtsRequest {
-            index_name: req.fts_index.clone().unwrap(),
-            query: req.fts_query.clone().unwrap(),
-            limit: pool_limit,
-            fuzzy_distance: req.fts_fuzzy_distance,
-        },
-    )?;
+    };
 
     struct FusedEntry {
         key: Vec<Value>,
