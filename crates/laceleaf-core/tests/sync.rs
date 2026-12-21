@@ -79,3 +79,32 @@ fn a_symlink_alias_never_takes_paths_from_the_real_folder() {
     assert_eq!(second["unchanged"], 2);
     assert_eq!(listed(&second, "skipped", "path"), ["alias", "zlink/inner"]);
 }
+
+#[test]
+fn a_file_larger_than_one_copy_chunk_keeps_its_exact_bytes_and_hash() {
+    use sha2::{Digest, Sha256};
+    let d = tempfile::tempdir().unwrap();
+    let (media, bucket) = (d.path().join("media"), d.path().join("bucket"));
+    std::fs::create_dir_all(&media).unwrap();
+    let bytes: Vec<u8> = (0..(3 << 20) + 12_345u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+    std::fs::write(media.join("clip.mp4"), &bytes).unwrap();
+    let want = hex::encode(Sha256::digest(&bytes));
+
+    let b = Bucket::open(&bucket).unwrap();
+    let r = sync(&b, &media);
+    assert_eq!(listed(&r, "changes", "sha256"), [want.clone()]);
+    let blob = std::fs::read(bucket.join("blobs").join(&want[..2]).join(&want)).unwrap();
+    assert!(blob == bytes, "blob bytes differ from the source file");
+    let stray: Vec<_> = walk(&bucket.join("blobs")).into_iter().filter(|p| p.ends_with(".tmp")).collect();
+    assert!(stray.is_empty(), "temp files left behind: {stray:?}");
+    assert_eq!(sync(&b, &media)["unchanged"], 1);
+}
+
+fn walk(dir: &std::path::Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_dir() { out.extend(walk(&p)); } else { out.push(p.to_string_lossy().into_owned()); }
+    }
+    out
+}

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
@@ -68,6 +68,25 @@ pub fn sha256_bytes(bytes: &[u8]) -> String {
     hex::encode(h.finalize())
 }
 
+const COPY_CHUNK: usize = 1 << 20;
+
+/// SHA-256 and byte length of a file, read in fixed-size chunks.
+fn sha256_file(path: &Path) -> CoreResult<(String, u64)> {
+    let mut f = File::open(path)?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; COPY_CHUNK];
+    let mut size = 0u64;
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+        size += n as u64;
+    }
+    Ok((hex::encode(h.finalize()), size))
+}
+
 fn lock_conn(conn: &Mutex<Connection>) -> CoreResult<std::sync::MutexGuard<'_, Connection>> {
     conn.lock()
         .map_err(|_| CoreError::Internal("sqlite connection mutex poisoned".into()))
@@ -101,6 +120,60 @@ impl StagedBlob {
             dest_path,
             tmp_path,
         })
+    }
+
+    /// Copy `src` into the blob store in fixed-size chunks, hashing the bytes as they are written.
+    /// The returned digest and size describe the staged copy, so a file that changes during the
+    /// copy still yields a blob whose name matches its content.
+    fn stage_file(bucket_dir: &Path, src: &Path) -> CoreResult<(Self, u64)> {
+        let blobs_dir = bucket_dir.join("blobs");
+        fs::create_dir_all(&blobs_dir)?;
+        let copy_path = blobs_dir.join(format!(".copy.{}.tmp", uuid::Uuid::new_v4()));
+        let copied = (|| -> CoreResult<(String, u64)> {
+            let mut input = File::open(src)?;
+            let mut out = File::create(&copy_path)?;
+            let mut h = Sha256::new();
+            let mut buf = vec![0u8; COPY_CHUNK];
+            let mut size = 0u64;
+            loop {
+                let n = input.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                h.update(&buf[..n]);
+                out.write_all(&buf[..n])?;
+                size += n as u64;
+            }
+            out.sync_all()?;
+            Ok((hex::encode(h.finalize()), size))
+        })();
+        let (sha, size) = match copied {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = fs::remove_file(&copy_path);
+                return Err(e);
+            }
+        };
+        let rel_path = blob_rel_path(&sha)?;
+        let dest_path = bucket_dir.join(&rel_path);
+        let tmp_path = dest_path.with_file_name(format!(".{sha}.{}.tmp", uuid::Uuid::new_v4()));
+        let moved = dest_path
+            .parent()
+            .map_or(Ok(()), fs::create_dir_all)
+            .and_then(|()| fs::rename(&copy_path, &tmp_path));
+        if let Err(e) = moved {
+            let _ = fs::remove_file(&copy_path);
+            return Err(e.into());
+        }
+        Ok((
+            Self {
+                sha,
+                rel_path,
+                dest_path,
+                tmp_path,
+            },
+            size,
+        ))
     }
 
     /// Install the staged temp file into `dest_path` while holding SQLite `BEGIN IMMEDIATE`
@@ -282,9 +355,7 @@ pub fn sync_folder(
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_nanos() as i64)
             .unwrap_or(0);
-        let bytes = fs::read(abs_path)?;
-        let actual_size = bytes.len() as i64;
-        let sha = sha256_bytes(&bytes);
+        let (sha, _) = sha256_file(abs_path)?;
         let blob_present = blob_abs_path(bucket_dir, &sha)?.exists();
         if existing_shas.get(rel_path).map(String::as_str) == Some(sha.as_str()) && blob_present {
             unchanged_paths.insert(rel_path.clone());
@@ -292,7 +363,20 @@ pub fn sync_folder(
         }
         // Always stage new/changed files so `install_under_tx` installs under `BEGIN IMMEDIATE`,
         // preventing GC from racing against an unreferenced pre-existing blob file.
-        let sb = Some(StagedBlob::stage(bucket_dir, &bytes)?);
+        let (blob, size) = match StagedBlob::stage_file(bucket_dir, abs_path) {
+            Ok(v) => v,
+            Err(e) => {
+                for (_, sb, ..) in &staged {
+                    if let Some(sb) = sb {
+                        sb.cleanup();
+                    }
+                }
+                return Err(e);
+            }
+        };
+        let sha = blob.sha.clone();
+        let actual_size = size as i64;
+        let sb = Some(blob);
         let entity = digest(&[serde_json::Value::String(rel_path.clone())], 6)?;
         let ver = &sha[..12];
         let unit_ref = format!("files:{entity}.{ver}");
