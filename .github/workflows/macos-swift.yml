@@ -1,0 +1,34 @@
+name: macOS Swift
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: &inputs
+      - 'Cargo.*'
+      - 'crates/**'
+      - 'swift/LaceleafCore/**'
+      - 'scripts/build-macos-xcframework.sh'
+      - '.github/workflows/macos-swift.yml'
+  pull_request:
+    paths: *inputs
+
+permissions:
+  contents: read
+
+jobs:
+  swift:
+    runs-on: macos-latest
+    timeout-minutes: 120
+    env:
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup default stable
+      - run: scripts/build-macos-xcframework.sh
+      - name: Test Swift against the packaged dylib
+        working-directory: swift/LaceleafCore
+        run: |
+          export DYLD_LIBRARY_PATH="$PWD/CLaceleaf.xcframework/macos-arm64_x86_64"
+          swift test -c release

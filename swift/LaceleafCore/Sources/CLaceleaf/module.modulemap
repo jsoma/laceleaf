@@ -1,0 +1,5 @@
+module CLaceleaf {
+    header "../../../../crates/laceleaf-ffi/include/laceleaf.h"
+    link "laceleaf_core"
+    export *
+}
