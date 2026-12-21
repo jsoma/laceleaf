@@ -225,10 +225,10 @@ def main() -> None:
         hits = [(h["key"][0], h["score"]) for h in found["hits"] if h["key"][0] != probe["face_ref"]][:5]
         sql = rows(core, """SELECT b.face_ref, list_cosine_similarity(a.vec, b.vec) AS sim FROM faces a, faces b
                             WHERE a.face_ref = ? AND b.vec IS NOT NULL AND b.face_ref <> a.face_ref
-                            ORDER BY sim DESC LIMIT 5""", [probe["face_ref"]])
-        check([k for k, _ in hits] == [r["face_ref"] for r in sql]
+                            ORDER BY sim DESC, b.face_ref LIMIT 5""", [probe["face_ref"]])
+        check(len(hits) == 5 and [k for k, _ in hits] == [r["face_ref"] for r in sql]
               and all(abs(sc - r["sim"]) < 1e-5 for (_, sc), r in zip(hits, sql)),
-              f"search_vectors top 5 match SQL cosine, best {hits[0][1]:.3f}")
+              f"search_vectors top 5 match SQL cosine, best {hits[0][1] if hits else float('nan'):.3f}")
 
         print("7. publish and read with plain DuckDB")
         out = a.bucket.parent / (a.bucket.name + "-edition")
