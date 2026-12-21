@@ -108,3 +108,28 @@ fn walk(dir: &std::path::Path) -> Vec<String> {
     }
     out
 }
+
+#[test]
+fn a_failed_sync_leaves_no_staged_copies_behind() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    let (media, bucket) = (d.path().join("media"), d.path().join("bucket"));
+    std::fs::create_dir_all(&media).unwrap();
+    std::fs::write(media.join("a.mp4"), vec![7u8; (1 << 20) + 1]).unwrap();
+    std::fs::write(media.join("z.mp4"), b"zzz").unwrap();
+    std::fs::set_permissions(media.join("z.mp4"), std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(media.join("z.mp4")).is_ok() {
+        return; // running as root: permissions don't block reads
+    }
+
+    let b = Bucket::open(&bucket).unwrap();
+    let err = b.call(&json!({"op": "sync_folder", "folder": media.to_string_lossy()}).to_string(), None);
+    assert!(err.is_err(), "sync should fail on the unreadable file");
+    let blobs = bucket.join("blobs");
+    let left = if blobs.exists() { walk(&blobs) } else { Vec::new() };
+    assert!(left.is_empty(), "files left in blobs/ after a failed sync: {left:?}");
+
+    std::fs::set_permissions(media.join("z.mp4"), std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(listed(&sync(&b, &media), "changes", "path"), ["a.mp4", "z.mp4"]);
+    assert!(walk(&blobs).iter().all(|p| !p.ends_with(".tmp")));
+}

@@ -347,40 +347,44 @@ pub fn sync_folder(
     // when content is new or its blob file is missing on disk.
     let mut staged: Vec<(String, Option<StagedBlob>, String, i64, i64, String)> = Vec::new();
     let mut unchanged_paths: BTreeSet<String> = BTreeSet::new();
-    for (rel_path, abs_path) in &disk_files {
-        let meta = fs::metadata(abs_path)?;
-        let mtime_ns = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos() as i64)
-            .unwrap_or(0);
-        let (sha, _) = sha256_file(abs_path)?;
-        let blob_present = blob_abs_path(bucket_dir, &sha)?.exists();
-        if existing_shas.get(rel_path).map(String::as_str) == Some(sha.as_str()) && blob_present {
-            unchanged_paths.insert(rel_path.clone());
-            continue;
-        }
-        // Always stage new/changed files so `install_under_tx` installs under `BEGIN IMMEDIATE`,
-        // preventing GC from racing against an unreferenced pre-existing blob file.
-        let (blob, size) = match StagedBlob::stage_file(bucket_dir, abs_path) {
-            Ok(v) => v,
-            Err(e) => {
-                for (_, sb, ..) in &staged {
-                    if let Some(sb) = sb {
-                        sb.cleanup();
-                    }
-                }
-                return Err(e);
+    // Any error while staging removes every blob copy this call already staged.
+    let stage_all = |staged: &mut Vec<(String, Option<StagedBlob>, String, i64, i64, String)>,
+                     unchanged_paths: &mut BTreeSet<String>|
+     -> CoreResult<()> {
+        for (rel_path, abs_path) in &disk_files {
+            let meta = fs::metadata(abs_path)?;
+            let mtime_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos() as i64)
+                .unwrap_or(0);
+            let (sha, _) = sha256_file(abs_path)?;
+            let blob_present = blob_abs_path(bucket_dir, &sha)?.exists();
+            if existing_shas.get(rel_path).map(String::as_str) == Some(sha.as_str()) && blob_present {
+                unchanged_paths.insert(rel_path.clone());
+                continue;
             }
-        };
-        let sha = blob.sha.clone();
-        let actual_size = size as i64;
-        let sb = Some(blob);
-        let entity = digest(&[serde_json::Value::String(rel_path.clone())], 6)?;
-        let ver = &sha[..12];
-        let unit_ref = format!("files:{entity}.{ver}");
-        staged.push((rel_path.clone(), sb, sha, actual_size, mtime_ns, unit_ref));
+            // Always stage new/changed files so `install_under_tx` installs under `BEGIN IMMEDIATE`,
+            // preventing GC from racing against an unreferenced pre-existing blob file.
+            let (blob, size) = StagedBlob::stage_file(bucket_dir, abs_path)?;
+            let sha = blob.sha.clone();
+            let actual_size = size as i64;
+            let sb = Some(blob);
+            let entity = digest(&[serde_json::Value::String(rel_path.clone())], 6)?;
+            let ver = &sha[..12];
+            let unit_ref = format!("files:{entity}.{ver}");
+            staged.push((rel_path.clone(), sb, sha, actual_size, mtime_ns, unit_ref));
+        }
+        Ok(())
+    };
+    if let Err(e) = stage_all(&mut staged, &mut unchanged_paths) {
+        for (_, sb, ..) in &staged {
+            if let Some(sb) = sb {
+                sb.cleanup();
+            }
+        }
+        return Err(e);
     }
 
     let cleanup_all = |items: &[(String, Option<StagedBlob>, String, i64, i64, String)]| {
