@@ -341,3 +341,39 @@ fn publishing_refuses_saved_views_an_edition_cannot_run() {
         assert!(!out.join("manifest.json").exists(), "{def}");
     }
 }
+
+#[test]
+fn binary_and_timestamp_values_decode_the_same_on_every_path() {
+    let (d, b) = tape();
+    let schema = json!([{"name": "id", "type": "BIGINT"}, {"name": "bin", "type": "BINARY"},
+                        {"name": "ts", "type": "TIMESTAMP"}]);
+    call(&b, json!({"op": "define_relation", "name": "bk", "kind": "bulk", "key_cols": ["id"], "schema": schema}));
+    call(&b, json!({"op": "define_relation", "name": "mt", "kind": "mutable", "key_cols": ["id"], "schema": schema}));
+    let rows = json!([
+        {"id": 1, "bin": "616263", "ts": "2024-01-02T03:04:05+02:00"},
+        {"id": 2, "bin": "00ff", "ts": 1704164645123456_i64},
+        {"id": 3, "bin": "6869", "ts": "2024-01-02T01:04:05Z"}]);
+    let mut bulk_rows = rows.clone();
+    for r in bulk_rows.as_array_mut().unwrap() {
+        r["_ll_unit_id"] = json!("u");
+    }
+    call(&b, json!({"op": "commit_bulk_parquet", "relation": "bk", "replaced_unit_ids": ["u"], "rows": bulk_rows}));
+    call(&b, json!({"op": "write_mutable", "relation": "mt", "overwrite": true, "rows": rows}));
+    let e = QueryEngine::open(&b).unwrap();
+    let shape = |rel: &str| format!("SELECT id, hex(bin) AS bin, CAST(ts AS VARCHAR) AS ts FROM {rel} ORDER BY id");
+    let bulk = live_rows(&e, &b, &shape("bk"));
+    assert_eq!(bulk[0], "1|616263|2024-01-02 01:04:05+00");
+    assert_eq!(bulk[1], "2|00FF|2024-01-02 03:04:05.123456+00");
+    assert_eq!(live_rows(&e, &b, &shape("mt")), bulk);
+
+    call(&b, json!({"op": "write_override", "overwrite": true, "overrides": [
+        {"target_relation": "bk", "subject_key": [3], "field": "bin", "value": "00ff"},
+        {"target_relation": "bk", "subject_key": [3], "field": "ts", "value": 1704164645123456_i64}]}));
+    let corrected = live_rows(&e, &b, &shape("bk"));
+    assert_eq!(corrected[2], "3|00FF|2024-01-02 03:04:05.123456+00");
+
+    let out = d.path().join("edition");
+    call(&b, json!({"op": "publish_edition", "out_dir": out.to_string_lossy(), "include_blobs": false}));
+    assert_eq!(edition_rows(&out, &shape("bk")), corrected);
+    assert_eq!(edition_rows(&out, &shape("mt")), bulk);
+}
