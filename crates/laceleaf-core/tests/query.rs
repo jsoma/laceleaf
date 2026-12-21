@@ -273,8 +273,9 @@ fn edition_rows(dir: &std::path::Path, sql: &str) -> Vec<String> {
         db.execute_batch(&format!("CREATE VIEW \"{name}\" AS SELECT * FROM read_parquet('{}')", path.display()))
             .unwrap();
     }
-    for (name, def) in m["views"].as_object().unwrap() {
-        db.execute_batch(&format!("CREATE VIEW \"{name}\" AS {}", def.as_str().unwrap())).unwrap();
+    for name in m["view_order"].as_array().unwrap() {
+        let name = name.as_str().unwrap();
+        db.execute_batch(&format!("CREATE VIEW \"{name}\" AS {}", m["views"][name].as_str().unwrap())).unwrap();
     }
     text_rows(&db, sql)
 }
@@ -307,6 +308,9 @@ fn live_rows(e: &QueryEngine, b: &Bucket, sql: &str) -> Vec<String> {
 #[test]
 fn a_published_edition_matches_live_sql() {
     let (d, b) = tape();
+    // Sorts before the view it reads, so an edition reader needs `view_order`.
+    call(&b, json!({"op": "define_relation", "name": "a_top_name", "kind": "view",
+        "sql_def": "SELECT name FROM labeled_summary ORDER BY n DESC, name LIMIT 1"}));
     call(&b, json!({"op": "write_override", "overwrite": true, "overrides": [
         {"target_relation": "items", "subject_key": ["doc1", "f2"], "field": "person", "value": "a"},
         {"target_relation": "items", "subject_key": ["doc9", "f9"], "field": "page", "value": 9}]}));
@@ -322,6 +326,7 @@ fn a_published_edition_matches_live_sql() {
         "SELECT * FROM labeled_summary ORDER BY ALL",
         "SELECT * FROM citations ORDER BY ALL",
         "SELECT * FROM unmatched_overrides ORDER BY ALL",
+        "SELECT * FROM a_top_name",
     ] {
         let live = live_rows(&e, &b, sql);
         assert!(!live.is_empty(), "{sql}");

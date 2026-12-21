@@ -68,6 +68,7 @@ pub fn publish_edition(bucket: &Bucket, req: &PublishEditionRequest) -> CoreResu
         "rev": export.rev,
         "tables": tables,
         "views": views,
+        "view_order": export.views.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
     });
     let manifest_path = out_dir.join("manifest.json");
     fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;

@@ -399,8 +399,10 @@ fn create_citations(conn: &Connection, has_bulk: bool) -> CoreResult<()> {
     Ok(())
 }
 
-fn create_saved_views(conn: &Connection, views: Vec<&RelationMeta>) -> CoreResult<()> {
+/// Create saved views, retrying until dependencies exist. Returns their names in creation (dependency) order.
+fn create_saved_views(conn: &Connection, views: Vec<&RelationMeta>) -> CoreResult<Vec<String>> {
     let mut pending = views;
+    let mut created = Vec::new();
     while !pending.is_empty() {
         let mut failed = Vec::new();
         let mut last_err = String::new();
@@ -411,6 +413,8 @@ fn create_saved_views(conn: &Connection, views: Vec<&RelationMeta>) -> CoreResul
             if let Err(e) = conn.execute(&sql, []) {
                 last_err = format!("saved view {}: {e}", rel.name);
                 failed.push(*rel);
+            } else {
+                created.push(rel.name.clone());
             }
         }
         if failed.len() == pending.len() {
@@ -418,11 +422,12 @@ fn create_saved_views(conn: &Connection, views: Vec<&RelationMeta>) -> CoreResul
         }
         pending = failed;
     }
-    Ok(())
+    Ok(created)
 }
 
 /// Create every relation `sql` can reach on `conn`, loading only the snapshot rows those relations use.
-pub fn install(conn: &Connection, snap: &CatalogSnapshot, needed: &BTreeSet<String>) -> CoreResult<()> {
+/// Returns the installed saved views in dependency order.
+pub fn install(conn: &Connection, snap: &CatalogSnapshot, needed: &BTreeSet<String>) -> CoreResult<Vec<String>> {
     let rels: Vec<&RelationMeta> =
         snap.relations.iter().filter(|r| needed.contains(&r.name.to_lowercase())).collect();
     let bulk: BTreeSet<&str> =
@@ -576,6 +581,5 @@ pub fn install(conn: &Connection, snap: &CatalogSnapshot, needed: &BTreeSet<Stri
             )?;
         }
     }
-    create_saved_views(conn, rels.iter().copied().filter(|r| r.kind == RelationKind::View).collect())?;
-    Ok(())
+    create_saved_views(conn, rels.iter().copied().filter(|r| r.kind == RelationKind::View).collect())
 }

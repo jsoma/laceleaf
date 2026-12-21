@@ -28,6 +28,7 @@ pub struct ExportedTable {
 pub struct Export {
     pub rev: i64,
     pub tables: Vec<ExportedTable>,
+    /// Saved views in dependency order: each one's definition only reads tables and earlier views.
     pub views: Vec<(String, String)>,
     pub blob_shas: BTreeSet<String>,
     pub guard: SharedGcGuard,
@@ -52,7 +53,7 @@ impl QueryEngine {
             }
         }
         let conn = self.connection()?;
-        views::install(&conn, &snap, &needed)
+        let order = views::install(&conn, &snap, &needed)
             .map_err(|e| CoreError::Query(format!("edition cannot ship its saved views: {e}")))?;
 
         let mut shipped: Vec<(String, &'static str, Vec<String>)> = snap
@@ -74,11 +75,12 @@ impl QueryEngine {
             let rows = write_select(&conn, &format!("SELECT * FROM {}", ident(&name)), &out_dir.join(&path))?;
             tables.push(ExportedTable { name, kind, key_cols, path, rows });
         }
-        let views = snap
-            .relations
-            .iter()
-            .filter(|r| r.kind == RelationKind::View)
-            .filter_map(|r| Some((r.name.clone(), r.sql_def.clone()?)))
+        let views = order
+            .into_iter()
+            .filter_map(|name| {
+                let def = snap.relations.iter().find(|r| r.name == name)?.sql_def.clone()?;
+                Some((name, def))
+            })
             .collect();
         let mut blob_shas: BTreeSet<String> = snap.files.iter().map(|f| f.sha256.clone()).collect();
         blob_shas.extend(snap.retained_blob_shas.iter().cloned());
