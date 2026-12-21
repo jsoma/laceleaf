@@ -6,7 +6,7 @@ on:
     paths: &inputs
       - 'Cargo.*'
       - 'crates/**'
-      - 'swift/LaceleafCore/**'
+      - 'swift/**'
       - 'scripts/build-macos-xcframework.sh'
       - '.github/workflows/macos-swift.yml'
   pull_request:
@@ -27,8 +27,17 @@ jobs:
           persist-credentials: false
       - run: rustup default stable
       - run: scripts/build-macos-xcframework.sh
-      - name: Test Swift against the packaged dylib
+      - name: Test Swift against the packaged framework
         working-directory: swift/LaceleafCore
+        run: swift test -c release
+      - name: Launch a relocated Mac app with the local Swift package
+        working-directory: swift/Smoke
         run: |
-          export DYLD_LIBRARY_PATH="$PWD/CLaceleaf.xcframework/macos-arm64_x86_64"
-          swift test -c release
+          xcodebuild -project Smoke.xcodeproj -scheme Smoke -configuration Release \
+            -destination 'platform=macOS' -derivedDataPath "$RUNNER_TEMP/build" build
+          app="$RUNNER_TEMP/Smoke.app"
+          mv "$RUNNER_TEMP/build/Build/Products/Release/Smoke.app" "$app"
+          codesign --verify --deep --strict "$app"
+          cd "$RUNNER_TEMP"
+          env -i HOME="$HOME" PATH=/usr/bin:/bin TMPDIR="$TMPDIR" \
+            "$app/Contents/MacOS/Smoke" "$RUNNER_TEMP/smoke.bucket"

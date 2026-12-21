@@ -1,0 +1,78 @@
+// !$*UTF8*$!
+{
+    archiveVersion = 1;
+    classes = {};
+    objectVersion = 56;
+    objects = {
+        A00000000000000000000001 = {
+            isa = PBXProject;
+            buildConfigurationList = A00000000000000000000002;
+            compatibilityVersion = "Xcode 14.0";
+            developmentRegion = en;
+            knownRegions = (en, Base);
+            mainGroup = A00000000000000000000004;
+            packageReferences = (A00000000000000000000008);
+            projectDirPath = "";
+            targets = (A00000000000000000000005);
+        };
+        A00000000000000000000002 = {
+            isa = XCConfigurationList;
+            buildConfigurations = (A00000000000000000000003);
+            defaultConfigurationName = Release;
+        };
+        A00000000000000000000003 = {
+            isa = XCBuildConfiguration;
+            buildSettings = { MACOSX_DEPLOYMENT_TARGET = 13.0; SDKROOT = macosx; SWIFT_VERSION = 5.0; };
+            name = Release;
+        };
+        A00000000000000000000004 = {
+            isa = PBXGroup;
+            children = (A0000000000000000000000A, A0000000000000000000000B);
+            sourceTree = "<group>";
+        };
+        A00000000000000000000005 = {
+            isa = PBXNativeTarget;
+            buildConfigurationList = A00000000000000000000006;
+            buildPhases = (A0000000000000000000000C, A0000000000000000000000D);
+            buildRules = ();
+            dependencies = ();
+            name = Smoke;
+            packageProductDependencies = (A00000000000000000000009);
+            productName = Smoke;
+            productReference = A0000000000000000000000B;
+            productType = "com.apple.product-type.application";
+        };
+        A00000000000000000000006 = {
+            isa = XCConfigurationList;
+            buildConfigurations = (A00000000000000000000007);
+            defaultConfigurationName = Release;
+        };
+        A00000000000000000000007 = {
+            isa = XCBuildConfiguration;
+            buildSettings = {
+                CODE_SIGN_IDENTITY = "-";
+                GENERATE_INFOPLIST_FILE = YES;
+                LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
+                PRODUCT_BUNDLE_IDENTIFIER = org.laceleaf.Smoke;
+                PRODUCT_NAME = Smoke;
+            };
+            name = Release;
+        };
+        A00000000000000000000008 = {
+            isa = XCLocalSwiftPackageReference;
+            relativePath = "../LaceleafCore";
+        };
+        A00000000000000000000009 = {
+            isa = XCSwiftPackageProductDependency;
+            package = A00000000000000000000008;
+            productName = LaceleafCore;
+        };
+        A0000000000000000000000A = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = main.swift; sourceTree = "<group>"; };
+        A0000000000000000000000B = {isa = PBXFileReference; explicitFileType = wrapper.application; path = Smoke.app; sourceTree = BUILT_PRODUCTS_DIR; };
+        A0000000000000000000000C = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A0000000000000000000000E); runOnlyForDeploymentPostprocessing = 0; };
+        A0000000000000000000000D = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (A0000000000000000000000F); runOnlyForDeploymentPostprocessing = 0; };
+        A0000000000000000000000E = {isa = PBXBuildFile; fileRef = A0000000000000000000000A; };
+        A0000000000000000000000F = {isa = PBXBuildFile; productRef = A00000000000000000000009; };
+    };
+    rootObject = A00000000000000000000001;
+}
