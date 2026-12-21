@@ -218,12 +218,17 @@ def main() -> None:
                           "candidates": [{"unit_id": f["unit_ref"], "input_hash": f["sha256"]} for f in files]})
         check(len(pend["pending"]) == len(files) - 1, f"ledger: {len(pend['pending'])} clips still pending at faces@2")
 
-        print("6. similar faces (SQL until search_vectors lands)")
-        probe = rows(core, "SELECT min(face_ref) m FROM faces WHERE vec IS NOT NULL")[0]["m"]
-        sim = rows(core, """SELECT b.face_ref, list_cosine_similarity(a.vec, b.vec) AS sim FROM faces a, faces b
+        print("6. similar faces")
+        probe = rows(core, "SELECT face_ref, vec FROM faces WHERE vec IS NOT NULL ORDER BY face_ref LIMIT 1")[0]
+        found = core.call({"op": "search_vectors", "relation": "faces", "key_cols": ["face_ref"], "vector_col": "vec",
+                           "query_vector": [float(v) for v in probe["vec"]], "limit": 6})
+        hits = [(h["key"][0], h["score"]) for h in found["hits"] if h["key"][0] != probe["face_ref"]][:5]
+        sql = rows(core, """SELECT b.face_ref, list_cosine_similarity(a.vec, b.vec) AS sim FROM faces a, faces b
                             WHERE a.face_ref = ? AND b.vec IS NOT NULL AND b.face_ref <> a.face_ref
-                            ORDER BY sim DESC LIMIT 5""", [probe])
-        check(len(sim) == 5 and sim[0]["sim"] >= sim[-1]["sim"], f"top match {sim[0]['sim']:.3f}")
+                            ORDER BY sim DESC LIMIT 5""", [probe["face_ref"]])
+        check([k for k, _ in hits] == [r["face_ref"] for r in sql]
+              and all(abs(sc - r["sim"]) < 1e-5 for (_, sc), r in zip(hits, sql)),
+              f"search_vectors top 5 match SQL cosine, best {hits[0][1]:.3f}")
 
         print("7. publish and read with plain DuckDB")
         out = a.bucket.parent / (a.bucket.name + "-edition")
