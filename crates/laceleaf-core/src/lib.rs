@@ -11,6 +11,7 @@ pub mod patch;
 pub mod publish;
 pub mod query;
 pub mod schema;
+pub mod search;
 pub mod snapshot;
 
 use std::fs;
@@ -35,6 +36,10 @@ use crate::mutable::{
 use crate::patch::{ApplyPatchResult, PatchV2};
 use crate::publish::{PublishEditionRequest, PublishEditionResult};
 use crate::schema::{configure_connection, initialize_database};
+use crate::search::{
+    BuildFtsIndexRequest, BuildFtsIndexResult, SearchFtsRequest, SearchFtsResult,
+    SearchVectorsRequest, SearchVectorsResult,
+};
 use crate::snapshot::{CatalogSnapshot, read_snapshot};
 
 /// Thread-safe handle to a Laceleaf Option B bucket (`project.sqlite` + Parquet parts + blobs).
@@ -235,6 +240,18 @@ impl Bucket {
 
     pub fn publish_edition(&self, req: &PublishEditionRequest) -> CoreResult<PublishEditionResult> {
         publish::publish_edition(self, req)
+    }
+
+    pub fn build_fts_index(&self, req: &BuildFtsIndexRequest) -> CoreResult<BuildFtsIndexResult> {
+        search::build_fts_index(self, req)
+    }
+
+    pub fn search_fts(&self, req: &SearchFtsRequest) -> CoreResult<SearchFtsResult> {
+        search::search_fts(self, req)
+    }
+
+    pub fn search_vectors(&self, req: &SearchVectorsRequest) -> CoreResult<SearchVectorsResult> {
+        search::search_vectors(self, req)
     }
 
     pub fn gc(&self) -> CoreResult<GcResult> {

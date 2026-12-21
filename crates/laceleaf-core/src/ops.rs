@@ -10,6 +10,7 @@ use crate::ledger::{AcceptChangesEntry, LedgerCandidate};
 use crate::mutable::{CitationInput, ReviewInput, WriteMutableRequest, WriteOverridesRequest};
 use crate::patch::PatchV2;
 use crate::publish::PublishEditionRequest;
+use crate::search::{BuildFtsIndexRequest, SearchFtsRequest, SearchVectorsRequest};
 
 /// Unified JSON dispatcher behind `ll_call(handle, op_json, in_bytes, in_len, ...)`.
 pub fn dispatch(bucket: &Bucket, op_json: &str, in_bytes: Option<&[u8]>) -> CoreResult<Value> {
@@ -147,6 +148,21 @@ pub fn dispatch(bucket: &Bucket, op_json: &str, in_bytes: Option<&[u8]>) -> Core
         "publish_edition" => {
             let parsed: PublishEditionRequest = serde_json::from_value(req)?;
             let res = bucket.publish_edition(&parsed)?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "build_fts_index" => {
+            let parsed: BuildFtsIndexRequest = serde_json::from_value(req)?;
+            let res = bucket.build_fts_index(&parsed)?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "search_fts" => {
+            let parsed: SearchFtsRequest = serde_json::from_value(req)?;
+            let res = bucket.search_fts(&parsed)?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "search_vectors" => {
+            let parsed: SearchVectorsRequest = serde_json::from_value(req)?;
+            let res = bucket.search_vectors(&parsed)?;
             Ok(serde_json::to_value(res)?)
         }
         "gc" => {

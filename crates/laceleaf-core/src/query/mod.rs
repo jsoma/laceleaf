@@ -97,6 +97,7 @@ impl QueryEngine {
             needed = views::reachable(sql, rels, targets);
             views::want(&needed, rels, targets)
         })?;
+        let rev = snap.head_rev;
         let conn = self.connection()?;
         let (tx, rx) = sync_channel::<Message>(CHANNEL_DEPTH);
         let handle = std::thread::spawn(move || {
@@ -131,7 +132,7 @@ impl QueryEngine {
                 return Err(CoreError::Internal("query thread ended before sending a schema".into()));
             }
         };
-        Ok(QueryReader { schema, rx: Some(rx), handle: Some(handle), _guard: guard })
+        Ok(QueryReader { rev, schema, rx: Some(rx), handle: Some(handle), _guard: guard })
     }
 }
 
@@ -144,6 +145,7 @@ enum Message {
 /// Owned stream of one query's batches. `next_batch` returns `None` only at a clean end; a failure mid-stream
 /// is returned as `Some(Err(..))`. Dropping the reader joins its thread and then releases `LOCK_SH`.
 pub struct QueryReader {
+    rev: i64,
     schema: SchemaRef,
     rx: Option<Receiver<Message>>,
     handle: Option<JoinHandle<()>>,
@@ -151,6 +153,10 @@ pub struct QueryReader {
 }
 
 impl QueryReader {
+    pub fn snapshot_rev(&self) -> i64 {
+        self.rev
+    }
+
     pub fn schema(&self) -> SchemaRef {
         self.schema.clone()
     }
