@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -188,33 +188,51 @@ fn rel_str(root: &Path, path: &Path) -> CoreResult<String> {
         .replace('\\', "/"))
 }
 
-/// Regular files under `dir`, following symlinks to files and directories. A directory is entered once per
-/// canonical path, so a link back up the tree is reported as a cycle instead of recursing forever.
-fn collect_folder_files(
+/// Regular files under `root`, following symlinks to files and directories. Every real directory is walked
+/// before any directory link, so a link can never take a path away from the real tree. A directory reached
+/// again through a link (an alias, a second link or a cycle) is reported in `skipped`.
+fn collect_folder_files(root: &Path, skipped: &mut Vec<SkippedPath>) -> CoreResult<BTreeMap<String, PathBuf>> {
+    let mut out = BTreeMap::new();
+    let mut visited = BTreeSet::new();
+    let mut links = VecDeque::new();
+    walk_dir(root, root, &mut visited, &mut out, skipped, &mut links)?;
+    while let Some(link) = links.pop_front() {
+        walk_dir(root, &link, &mut visited, &mut out, skipped, &mut links)?;
+    }
+    Ok(out)
+}
+
+/// Walk `dir` and its real subdirectories; directory symlinks are queued in `links` for later.
+fn walk_dir(
     root: &Path,
     dir: &Path,
     visited: &mut BTreeSet<PathBuf>,
     out: &mut BTreeMap<String, PathBuf>,
     skipped: &mut Vec<SkippedPath>,
+    links: &mut VecDeque<PathBuf>,
 ) -> CoreResult<()> {
     if !visited.insert(fs::canonicalize(dir)?) {
-        skipped.push(SkippedPath { path: rel_str(root, dir)?, reason: "directory already synced through another path (symlink cycle or second link)".into() });
+        let reason = "directory already synced through another path (alias, second link or cycle)";
+        skipped.push(SkippedPath { path: rel_str(root, dir)?, reason: reason.into() });
         return Ok(());
     }
     let mut entries = fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
         let path = entry.path();
+        let is_link = entry.file_type()?.is_symlink();
         let meta = match fs::metadata(&path) {
             Ok(m) => m,
-            Err(e) if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) => {
+            Err(e) if is_link => {
                 skipped.push(SkippedPath { path: rel_str(root, &path)?, reason: format!("broken symlink: {e}") });
                 continue;
             }
             Err(e) => return Err(e.into()),
         };
-        if meta.is_dir() {
-            collect_folder_files(root, &path, visited, out, skipped)?;
+        if meta.is_dir() && is_link {
+            links.push_back(path);
+        } else if meta.is_dir() {
+            walk_dir(root, &path, visited, out, skipped, links)?;
         } else if meta.is_file() {
             out.insert(rel_str(root, &path)?, path);
         } else {
@@ -241,9 +259,8 @@ pub fn sync_folder(
             folder.display()
         )));
     }
-    let mut disk_files = BTreeMap::new();
     let mut skipped = Vec::new();
-    collect_folder_files(folder, folder, &mut BTreeSet::new(), &mut disk_files, &mut skipped)?;
+    let disk_files = collect_folder_files(folder, &mut skipped)?;
 
     // Short read-only lookup of existing file hashes outside disk I/O.
     let existing_shas: BTreeMap<String, String> = {

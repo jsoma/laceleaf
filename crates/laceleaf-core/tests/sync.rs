@@ -57,3 +57,25 @@ fn changes_list_updated_and_removed_files_with_their_unit_refs() {
     assert_eq!(second["unchanged"], 1);
     assert!(sync(&b, &media)["changes"].as_array().unwrap().is_empty());
 }
+
+#[test]
+fn a_symlink_alias_never_takes_paths_from_the_real_folder() {
+    let d = tempfile::tempdir().unwrap();
+    let media = d.path().join("media");
+    std::fs::create_dir_all(media.join("videos/nested")).unwrap();
+    std::fs::write(media.join("videos/clip.mp4"), b"clip").unwrap();
+    std::fs::write(media.join("videos/nested/deep.mp4"), b"deep").unwrap();
+    let b = Bucket::open(d.path().join("bucket")).unwrap();
+    let first = sync(&b, &media);
+    // `alias` sorts before `videos`, and `zlink/inner` links into the real tree from inside another link.
+    symlink(media.join("videos"), media.join("alias")).unwrap();
+    std::fs::create_dir_all(d.path().join("outside")).unwrap();
+    symlink(media.join("videos/nested"), d.path().join("outside/inner")).unwrap();
+    symlink(d.path().join("outside"), media.join("zlink")).unwrap();
+
+    let second = sync(&b, &media);
+    assert!(second["changes"].as_array().unwrap().is_empty(), "{second}");
+    assert_eq!(second["rev"], first["rev"]);
+    assert_eq!(second["unchanged"], 2);
+    assert_eq!(listed(&second, "skipped", "path"), ["alias", "zlink/inner"]);
+}
