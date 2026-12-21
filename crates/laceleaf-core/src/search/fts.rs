@@ -264,7 +264,9 @@ pub fn build_fts_index(
     let build_res: CoreResult<usize> = (|| {
         let index = Index::create_in_dir(&tmp_dir, schema).map_err(tantivy_err)?;
         register_tokenizers(&index)?;
-        let mut writer = index.writer(WRITER_HEAP_BYTES).map_err(tantivy_err)?;
+        let mut writer = index
+            .writer_with_num_threads(1, WRITER_HEAP_BYTES)
+            .map_err(tantivy_err)?;
 
         let k_count = req.key_cols.len();
         let mut doc_count = 0usize;
@@ -290,6 +292,7 @@ pub fn build_fts_index(
             }
         }
         writer.commit().map_err(tantivy_err)?;
+        writer.wait_merging_threads().map_err(tantivy_err)?;
 
         let meta = IndexMeta {
             index_name: req.index_name.clone(),
@@ -964,7 +967,11 @@ pub(crate) fn search_fts_with_meta(
         ));
     };
 
-    let reader = index.reader().map_err(tantivy_err)?;
+    let reader = index
+        .reader_builder()
+        .reload_policy(tantivy::ReloadPolicy::Manual)
+        .try_into()
+        .map_err(tantivy_err)?;
     let searcher = reader.searcher();
     let total_docs = usize::try_from(searcher.num_docs()).unwrap_or(usize::MAX);
     let effective_limit = req.limit.min(total_docs);

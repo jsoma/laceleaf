@@ -839,4 +839,13 @@ fn extended_column_types_and_concurrent_rebuild_safety() {
     for h in readers {
         h.join().unwrap();
     }
+
+    // Tight zero-pause search loop must not leak background file-watcher threads.
+    for _ in 0..200 {
+        let res = call(
+            &b,
+            json!({"op": "search_fts", "index_name": "events_fts", "query": "budget", "limit": 5}),
+        );
+        assert_eq!(res["hits"].as_array().unwrap().len(), 1);
+    }
 }
