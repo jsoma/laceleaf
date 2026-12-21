@@ -11,15 +11,19 @@ From the repository root, with Xcode and stable Rust installed via rustup:
 ```sh
 scripts/build-macos-xcframework.sh
 cd swift/LaceleafCore
-DYLD_LIBRARY_PATH="$PWD/CLaceleaf.xcframework/macos-arm64_x86_64" swift test -c release
+swift test -c release
 ```
 
 Build before opening the local package in Xcode. The generated XCFramework
-contains one universal arm64 and x86_64 dylib and the public C header. The build
+contains a universal arm64 and x86_64 `CLaceleaf.framework`. The build
 checks each slice's eight exports and runs the C smoke test on the host.
-For a Mac app, add the local package, link the LaceleafCore product and embed
-and sign libCLaceleaf.dylib in the app's Frameworks directory. The build script
-uses an ad hoc signature for local testing.
+The framework uses an ad hoc signature for local testing.
+
+For a Mac app, add the local package in Xcode and link the LaceleafCore
+product. Xcode embeds the framework in the app. The example in
+[`swift/Smoke`](../Smoke) tests this by opening a bucket and querying it.
+CI moves the app outside the build tree, runs it without loader overrides,
+and checks the loaded framework path.
 
 ## Example
 
